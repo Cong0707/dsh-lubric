@@ -1,15 +1,14 @@
 # 标准 dsh bundle patch。dsh plugin add 之后，loader 自动应用这个 patch。
 #
-# 两件事缺一不可：
-#   1. disable 原版 session-persistence-jsonl —— 否则两边都注册 sessionPersistence，
-#      报 service has been registered at <session-persistence-jsonl-service>
-#   2. insert 本插件，name 用相对路径
+# 只插入本插件，不禁用原版后端：
+#   原版继续提供 sessionPersistence 服务，本插件在它注册完成之后就地把自己的实现
+#   装到同一个实例上。这样不依赖 patch 的应用顺序，也不依赖原版那行的 id——
+#   用 disabled 去关它时，只要装配顺序或行 id 与预期不同，就会留下「两边都注册」
+#   的冲突（service ... has been registered at <session-persistence-jsonl-service>）。
 #
 # name 为什么是 './lib/index.js'：loader 对以 . 开头的 specifier 走
 # new URL(name, baseUrl)，bundle patch 的 baseUrl 是 bundle 目录，所以指向本包实现。
 # 裸包名走 import.meta.resolve，实测解析不到，而且失败是静默的。
-- id: session-persistence-jsonl
-  disabled: true
 - insert:
     - id: dsh-lubric
       name: './lib/index.js'
