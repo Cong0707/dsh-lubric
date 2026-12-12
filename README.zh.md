@@ -62,11 +62,13 @@ JSON 解析**刻意不接管**。测量表明，由原生代码构造数十万�
 ## 安装
 
 ```bash
-dsh plugin --profile web add dsh-lubric
+dsh plugin --profile web add github:Cong0707/dsh-lubric
 # 重启 dsh
 ```
 
-同样支持从源码目录安装：
+仓库自带预编译的原生模块，安装过程不涉及任何编译步骤。
+
+也可以从本地源码目录安装：
 
 ```bash
 dsh plugin --profile web add file:/path/to/dsh-lubric

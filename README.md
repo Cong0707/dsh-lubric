@@ -75,11 +75,13 @@ becomes a JavaScript value.
 ## Install
 
 ```bash
-dsh plugin --profile web add dsh-lubric
+dsh plugin --profile web add github:Cong0707/dsh-lubric
 # restart dsh
 ```
 
-Installation from a source checkout is equally supported:
+The repository ships the prebuilt native module, so installation involves no build step.
+
+Installation from a local checkout is equally supported:
 
 ```bash
 dsh plugin --profile web add file:/path/to/dsh-lubric
