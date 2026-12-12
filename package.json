@@ -18,7 +18,8 @@
     }
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "build:native": "cargo build --release --manifest-path native/lubric-native/Cargo.toml && node -e \"require('node:fs').copyFileSync('native/lubric-native/target/release/lubric_native.dll','native/lubric-native/target/release/lubric_native.node')\""
   },
   "files": [
     "lib/",
