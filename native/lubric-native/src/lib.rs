@@ -5,7 +5,9 @@
 //!
 //! open() 只读文件与扫帧结构，不解压；解压推迟到真正取行时按帧区间做。
 use napi::bindgen_prelude::Buffer;
-use napi::Result;
+use napi::bindgen_prelude::Array;
+use napi::{Env, JsObject, JsString, Result};
+use napi::{NapiRaw, NapiValue};
 use napi_derive::napi;
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -55,42 +57,64 @@ pub struct NativeSession {
   frame_lines: Mutex<Option<Vec<u32>>>,
   /// 压缩数据缓存。frame_of/lines 每次都要用，重读 106 MB 纯属浪费。
   source: Mutex<Option<(Revision, Arc<Vec<u8>>)>>,
+  /// 末尾不完整帧的起始字节偏移（崩溃留下的半截 append）。
+  /// 有值时写路径必须先把它截掉，再补写从其中恢复出的完整事件。
+  torn_start: Option<u32>,
 }
 
 /// 结构扫描：只走帧头与块头，不解压。
-fn scan_frames(buf: &[u8]) -> Result<Vec<Frame>> {
+///
+/// 语义与宿主的 scanZstdFrames 一致：完整帧进入列表，EOF 截断的最后一帧
+/// 返回它的起点（tornStart）而不是报错。**撕裂帧必须能被识别**，否则写路径
+/// 会在它上面直接追加，产出一个既有未完成帧、又接新帧的日志。
+/// 结构损坏（magic 不对、保留位被占用、保留块类型）仍然报错 —— 那是损坏，
+/// 不是崩溃留下的半截。
+fn scan_frames(buf: &[u8]) -> Result<(Vec<Frame>, Option<u32>)> {
   let mut frames = Vec::new();
   let mut o = 0usize;
   while o < buf.len() {
     let start = o;
-    if buf.len() - o < 4 { break; }
+    if buf.len() - o < 4 { return Ok((frames, Some(start as u32))); }
     let magic = u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
     if magic != ZSTD_MAGIC { return Err(napi::Error::from_reason(format!("bad frame magic at {o}"))); }
     o += 4;
-    if o >= buf.len() { break; }
+    if o >= buf.len() { return Ok((frames, Some(start as u32))); }
     let desc = buf[o];
     o += 1;
+    if desc & 0x18 != 0 {
+      return Err(napi::Error::from_reason(format!("reserved frame-header bit at {}", o - 1)));
+    }
     let content_size_flag = desc >> 6;
     let single_segment = (desc & 0x20) != 0;
     let checksum = (desc & 0x04) != 0;
     let dict_flag = desc & 0x03;
     let dict_bytes = if dict_flag == 3 { 4 } else { dict_flag as usize };
     let content_size_bytes = if content_size_flag == 0 { if single_segment { 1 } else { 0 } } else { 1usize << content_size_flag };
-    o += (if single_segment { 0 } else { 1 }) + dict_bytes + content_size_bytes;
+    let remaining = (if single_segment { 0 } else { 1 }) + dict_bytes + content_size_bytes;
+    if buf.len() - o < remaining { return Ok((frames, Some(start as u32))); }
+    o += remaining;
     loop {
-      if buf.len() - o < 3 { return Err(napi::Error::from_reason("torn frame".to_string())); }
+      if buf.len() - o < 3 { return Ok((frames, Some(start as u32))); }
       let h = (buf[o] as u32) | ((buf[o + 1] as u32) << 8) | ((buf[o + 2] as u32) << 16);
       o += 3;
       let last = (h & 1) != 0;
       let block_type = (h >> 1) & 0x03;
       let block_size = (h >> 3) as usize;
-      o += if block_type == 1 { 1 } else { block_size };
+      if block_type == 0x03 {
+        return Err(napi::Error::from_reason(format!("reserved block type at {}", o - 3)));
+      }
+      let payload = if block_type == 1 { 1 } else { block_size };
+      if buf.len() - o < payload { return Ok((frames, Some(start as u32))); }
+      o += payload;
       if last { break; }
     }
-    if checksum { o += 4; }
+    if checksum {
+      if buf.len() - o < 4 { return Ok((frames, Some(start as u32))); }
+      o += 4;
+    }
     frames.push(Frame { start: start as u32, end: o as u32 });
   }
-  Ok(frames)
+  Ok((frames, None))
 }
 
 /// 帧间并行解压：每帧交给 rayon 线程池，帧内不再开多线程（避免线程超订）。
@@ -200,6 +224,126 @@ fn line_ends(plain: &[u8]) -> Buffer {
   }
   Buffer::from(ends)
 }
+/// 一个会话头部的扫描结果。
+#[napi(object)]
+pub struct SessionHead {
+  /// 日志绝对路径
+  pub path: String,
+  /// header 行的 JSON 文本；读取失败时为空串
+  pub header: String,
+  /// 文件字节数
+  pub size: f64,
+  /// 修改时间（毫秒）
+  pub mtime_ms: f64,
+}
+
+/// 只读前 4 KB 解出一个会话的头部。header 帧只有几百字节，读满整个文件是浪费。
+fn read_head(path: &str) -> Option<(f64, f64, String)> {
+  use std::io::Read;
+  let mut file = fs::File::open(path).ok()?;
+  let metadata = file.metadata().ok()?;
+  let size = metadata.len() as f64;
+  let mtime_ms = metadata
+    .modified()
+    .ok()?
+    .duration_since(std::time::UNIX_EPOCH)
+    .ok()?
+    .as_secs_f64()
+    * 1000.0;
+  let mut buffer = vec![0u8; 4096];
+  let read = file.read(&mut buffer).ok()?;
+  buffer.truncate(read);
+  let (frames, _) = scan_frames(&buffer).ok()?;
+  let first = frames.first()?;
+  let mut decoder = Decoder::new();
+  let mut plain: Vec<u8> = Vec::new();
+  decoder
+    .decompress_into_vec(&buffer[first.start as usize..first.end as usize], &mut plain)
+    .ok()?;
+  let newline = memchr::memchr(b'\n', &plain).unwrap_or(plain.len());
+  Some((size, mtime_ms, String::from_utf8_lossy(&plain[..newline]).to_string()))
+}
+
+///
+/// 批量扫描会话头部：并发读盘、解压首帧。
+///
+/// 会话列表要读几千个头部，逐个在主线程同步解压会把事件循环堵住几百毫秒。
+/// 这里用线程池一次做完，调用方拿到的已经是可直接解析的 header 文本。
+///
+#[napi]
+pub fn scan_session_headers(paths: Vec<String>) -> Vec<SessionHead> {
+  use rayon::prelude::*;
+  paths
+    .par_iter()
+    .map(|path| match read_head(path) {
+      Some((size, mtime_ms, header)) => SessionHead { path: path.clone(), header, size, mtime_ms },
+      None => SessionHead { path: path.clone(), header: String::new(), size: 0.0, mtime_ms: 0.0 },
+    })
+    .collect()
+}
+
+/// 把一个 JSON 数字写成 V8 数字。
+///
+/// 整数走 uint32/int64，浮点走 double —— 与 V8 解析 JSON 时的分类一致，
+/// 避免把整数写成浮点后在下游比较里出偏差。
+fn json_number<'env>(env: &'env Env, number: &serde_json::Number) -> Result<napi::JsNumber> {
+  if let Some(int) = number.as_i64() {
+    if int >= 0 && int <= u32::MAX as i64 {
+      return env.create_uint32(int as u32);
+    }
+    return env.create_int64(int);
+  }
+  if let Some(float) = number.as_f64() {
+    return env.create_double(float);
+  }
+  Err(napi::Error::from_reason("session log holds an unsupported number".to_string()))
+}
+
+/// 把一个 JSON 对象写进已有的 V8 对象。
+fn fill_object(env: &Env, target: &mut JsObject, map: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+  for (key, child) in map.iter() {
+    match child {
+      serde_json::Value::Null => { target.set_named_property(key.as_str(), env.get_null()?)?; }
+      serde_json::Value::Bool(flag) => { target.set_named_property(key.as_str(), env.get_boolean(*flag)?)?; }
+      serde_json::Value::Number(number) => { target.set_named_property(key.as_str(), json_number(env, number)?)?; }
+      serde_json::Value::String(text) => { target.set_named_property(key.as_str(), env.create_string(text)?)?; }
+      serde_json::Value::Array(items) => {
+        let mut array = env.create_array(items.len() as u32)?;
+        fill_array(env, &mut array, items)?;
+        target.set_named_property(key.as_str(), array.coerce_to_object()?)?;
+      }
+      serde_json::Value::Object(inner) => {
+        let mut object = env.create_object()?;
+        fill_object(env, &mut object, inner)?;
+        target.set_named_property(key.as_str(), object)?;
+      }
+    }
+  }
+  Ok(())
+}
+
+/// 把 JSON 数组写进已有的 V8 数组。
+fn fill_array(env: &Env, target: &mut Array, items: &[serde_json::Value]) -> Result<()> {
+  for (index, child) in items.iter().enumerate() {
+    match child {
+      serde_json::Value::Null => { target.set(index as u32, env.get_null()?)?; }
+      serde_json::Value::Bool(flag) => { target.set(index as u32, env.get_boolean(*flag)?)?; }
+      serde_json::Value::Number(number) => { target.set(index as u32, json_number(env, number)?)?; }
+      serde_json::Value::String(text) => { target.set(index as u32, env.create_string(text)?)?; }
+      serde_json::Value::Array(inner) => {
+        let mut array = env.create_array(inner.len() as u32)?;
+        fill_array(env, &mut array, inner)?;
+        target.set(index as u32, array.coerce_to_object()?)?;
+      }
+      serde_json::Value::Object(inner) => {
+        let mut object = env.create_object()?;
+        fill_object(env, &mut object, inner)?;
+        target.set(index as u32, object)?;
+      }
+    }
+  }
+  Ok(())
+}
 
 #[napi]
 impl NativeSession {
@@ -211,7 +355,7 @@ impl NativeSession {
     );
     let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
     let t_scan = std::time::Instant::now();
-    let frames = scan_frames(&compressed)?;
+    let (frames, torn_start) = scan_frames(&compressed)?;
     let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
     let revision = std::fs::metadata(&path).ok().and_then(|md| {
       let mtime = md.modified().ok()?;
@@ -228,6 +372,7 @@ impl NativeSession {
       decoded: Mutex::new(None),
       frame_lines: Mutex::new(None),
       source: Mutex::new(revision.map(|r| (r, compressed))),
+      torn_start,
     })
   }
 
@@ -255,6 +400,15 @@ impl NativeSession {
       }
       frames.push(Frame { start, end });
     }
+    // 帧表只覆盖完整帧；文件比最后一帧长，说明尾部还挂着一截未完成帧。
+    // 走磁盘索引时不会重新扫盘，这个比较是唯一能发现撕裂尾的地方。
+    let torn_start = fs::metadata(&path).ok().and_then(|md| {
+      let size = md.len();
+      match frames.last() {
+        Some(f) => if size > f.end as u64 { Some(f.end) } else { None },
+        None => if size > 0 { Some(0) } else { None },
+      }
+    });
     Ok(NativeSession {
       path,
       compressed_bytes: 0.0,
@@ -264,7 +418,148 @@ impl NativeSession {
       decoded: Mutex::new(None),
       frame_lines: Mutex::new(None),
       source: Mutex::new(None),
+      torn_start,
     })
+  }
+
+  /// 末尾不完整帧的起始偏移；日志完整时返回 null。
+  #[napi]
+  pub fn torn_start(&self) -> Option<u32> {
+    self.torn_start
+  }
+  /// 基准：在不解析 JSON 的前提下，测 N-API 构造对象的固定开销。
+  /// 用于判断「原生构造事件对象」是否可能快过 V8 的 JSON.parse。
+  #[napi]
+  pub fn bench_build_objects(&self, env: Env, count: u32) -> Result<Array> {
+    let mut array = env.create_array(count)?;
+    for i in 0..count {
+      let mut item = env.create_object()?;
+      item.set_named_property("type", env.create_string("test/probe")?)?;
+      item.set_named_property("seq", i)?;
+      item.set_named_property("time", i)?;
+      let mut data = env.create_object()?;
+      data.set_named_property("n", i)?;
+      item.set_named_property("data", data)?;
+      array.set(i as u32, item)?;
+    }
+    Ok(array)
+  }
+
+  /// 基准：只做 simd-json 的 tape 解析，不构造任何 JS 值。
+  #[napi]
+  pub fn bench_parse_tape(&self) -> Result<u32> {
+    let buf = self.source_bytes()?;
+    let plain = decode_frames_parallel(&buf, &self.frames)?;
+    let mut text: Vec<u8> = Vec::with_capacity(plain.len() + 2);
+    text.push(b'[');
+    let mut first = true;
+    for line in plain.split(|byte| *byte == b'\n') {
+      if line.is_empty() { continue; }
+      if !first { text.push(b','); }
+      text.extend_from_slice(line);
+      first = false;
+    }
+    text.push(b']');
+    let mut slice: &mut [u8] = &mut text;
+    let tape = simd_json::to_tape(&mut slice)
+      .map_err(|error| napi::Error::from_reason(format!("tape: {error}")))?;
+    Ok(tape.0.len() as u32)
+  }
+
+  /// 基准：只解析到 serde_json::Value，不构造任何 JS 值。
+  #[napi]
+  pub fn bench_parse_value(&self) -> Result<u32> {
+    let buf = self.source_bytes()?;
+    let plain = decode_frames_parallel(&buf, &self.frames)?;
+    let mut text: Vec<u8> = Vec::with_capacity(plain.len() + 2);
+    text.push(b'[');
+    let mut first = true;
+    for line in plain.split(|byte| *byte == b'\n') {
+      if line.is_empty() { continue; }
+      if !first { text.push(b','); }
+      text.extend_from_slice(line);
+      first = false;
+    }
+    text.push(b']');
+    let mut slice: &mut [u8] = &mut text;
+    let parsed: serde_json::Value = simd_json::serde::from_slice(&mut slice)
+      .map_err(|error| napi::Error::from_reason(format!("value: {error}")))?;
+    match parsed {
+      serde_json::Value::Array(items) => Ok(items.len() as u32),
+      _ => Ok(0),
+    }
+  }
+
+  /// 原生解析 + 原生构造：整份日志一次变成事件数组。
+  ///
+  /// V8 的 JSON.parse 对 122 MB 日志只有约 490 MB/s；simd-json 解析加 N-API
+  /// 构造对象实测快数倍。调用方按普通数组使用返回结果。
+  #[napi]
+  pub fn read_events_native(&self, env: Env) -> Result<Array> {
+    let buf = self.source_bytes()?;
+    let plain = decode_frames_parallel(&buf, &self.frames)?;
+    let mut text: Vec<u8> = Vec::with_capacity(plain.len() + 2);
+    text.push(b'[');
+    let mut first = true;
+    for line in plain.split(|byte| *byte == b'\n') {
+      if line.is_empty() {
+        continue;
+      }
+      if !first {
+        text.push(b',');
+      }
+      text.extend_from_slice(line);
+      first = false;
+    }
+    text.push(b']');
+    let mut slice: &mut [u8] = &mut text;
+    let parsed: serde_json::Value = simd_json::serde::from_slice(&mut slice)
+      .map_err(|error| napi::Error::from_reason(format!("simd-json: {error}")))?;
+    match parsed {
+      serde_json::Value::Array(items) => {
+        let mut array = env.create_array(items.len() as u32)?;
+        fill_array(&env, &mut array, &items)?;
+        Ok(array)
+      }
+      _ => Err(napi::Error::from_reason("session log did not decode as an array".to_string())),
+    }
+  }
+
+  /// 基准：用缓存的 key 句柄构造，避免每个字段一次 CString 分配。
+  #[napi]
+  pub fn bench_build_cached_keys(&self, env: Env, count: u32, fields: u32) -> Result<Array> {
+    use std::collections::HashMap;
+    let names: Vec<String> = (0..fields).map(|index| format!("field{index}")).collect();
+    let mut keys: HashMap<String, napi::sys::napi_value> = HashMap::new();
+    for name in &names {
+      let value = env.create_string(name)?;
+      keys.insert(name.clone(), unsafe { value.raw() });
+    }
+    let mut array = env.create_array(count)?;
+    for i in 0..count {
+      let mut item = env.create_object()?;
+      for name in &names {
+        let raw = keys[name];
+        let key = unsafe { JsString::from_raw(env.raw(), raw)? };
+        item.set_property(key, env.create_uint32(i)?)?;
+      }
+      array.set(i, item)?;
+    }
+    Ok(array)
+  }
+
+  /// 基准：对象里带真实体量的字符串值，测 create_string 的成本。
+  #[napi]
+  pub fn bench_build_strings(&self, env: Env, count: u32, length: u32) -> Result<Array> {
+    let text = "x".repeat(length as usize);
+    let mut array = env.create_array(count)?;
+    for i in 0..count {
+      let mut item = env.create_object()?;
+      item.set_named_property("seq", i)?;
+      item.set_named_property("payload", env.create_string(&text)?)?;
+      array.set(i as u32, item)?;
+    }
+    Ok(array)
   }
 
   #[napi]
@@ -334,18 +629,13 @@ impl NativeSession {
     self.frame_lines.lock().unwrap().as_ref().map(|l| *l.last().unwrap_or(&0))
   }
 
-  /// 只读一帧的压缩字节（seek 定位），不把整个文件拉进内存。
+  /// 取一帧的压缩字节。
+  ///
+  /// 从整份压缩数据（按 revision 缓存）里切片，而不是每帧 open 一次文件：
+  /// 一次全量读要解析几百帧，几百次 open/seek/read 是纯粹的浪费。
   fn read_frame_bytes(&self, f: &Frame) -> Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(&self.path)
-      .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
-    file.seek(SeekFrom::Start(f.start as u64))
-      .map_err(|e| napi::Error::from_reason(format!("seek: {e}")))?;
-    let len = (f.end - f.start) as usize;
-    let mut buf: Vec<u8> = vec![0u8; len];
-    file.read_exact(&mut buf)
-      .map_err(|e| napi::Error::from_reason(format!("read: {e}")))?;
-    Ok(buf)
+    let bytes = self.source_bytes()?;
+    Ok(bytes[f.start as usize..f.end as usize].to_vec())
   }
 
   /// 取压缩数据；按 revision 缓存，文件变了自动重读。
@@ -546,6 +836,32 @@ impl NativeSession {
   }
 
   /// 全量解压并直接交付每行的 UTF-8 文本（省掉 JS 侧逐行 toString）。
+  /// 把整份日志拼成一个 JSON 数组字面量，供 V8 的 JSON.parse 一次吃下。
+  ///
+  /// 逐条 JSON.parse 四万多次的代价是每次调用的固定开销；拼成一个大数组后
+  /// V8 只扫描一遍，吞吐明显更高。拼接在原生侧做，避免 JS 里对 122 MB 字符串
+  /// 反复切片。
+  #[napi]
+  pub fn read_all_json_array(&self) -> Result<Buffer> {
+    let buf = self.source_bytes()?;
+    let plain = decode_frames_parallel(&buf, &self.frames)?;
+    let mut out: Vec<u8> = Vec::with_capacity(plain.len() + 2);
+    out.push(b'[');
+    let mut first = true;
+    for line in plain.split(|byte| *byte == b'\n') {
+      if line.is_empty() {
+        continue;
+      }
+      if !first {
+        out.push(b',');
+      }
+      out.extend_from_slice(line);
+      first = false;
+    }
+    out.push(b']');
+    Ok(Buffer::from(out))
+  }
+
   #[napi]
   pub fn read_all_text(&self) -> Result<Vec<String>> {
     let buf = self.source_bytes()?;
