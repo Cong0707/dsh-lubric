@@ -19,18 +19,18 @@
   },
   "scripts": {
     "test": "node --test",
-    "build:native": "cargo build --release --manifest-path native/lubric-native/Cargo.toml && node -e \"require('node:fs').copyFileSync('native/lubric-native/target/release/lubric_native.dll','native/lubric-native/target/release/lubric_native.node')\""
+    "build:native": "cargo build --release --manifest-path native/lubric-native/Cargo.toml && node -e \"const fs=require('node:fs');for(const t of ['native/lubric-native/target/release/lubric_native.node','native/lubric-native/lubric_native.node'])fs.copyFileSync('native/lubric-native/target/release/lubric_native.dll',t)\""
   },
   "files": [
     "lib/",
     "native/lubric-native/src/",
     "native/lubric-native/Cargo.toml",
-    "native/lubric-native/target/release/*.node",
     "cordis.patch.yml",
     "docs/",
     "README.md",
     "README.zh.md",
-    "LICENSE"
+    "LICENSE",
+    "native/lubric-native/lubric_native.node"
   ],
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.18.5"

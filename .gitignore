@@ -4,6 +4,7 @@ node_modules/
 # Rust 构建产物
 native/*/target/
 *.node
+!native/lubric-native/lubric_native.node
 *.dll
 *.pdb
 Cargo.lock
