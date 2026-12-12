@@ -37,6 +37,7 @@ function fakeCtx() {
   const listeners = new Map();
   return {
     listeners,
+    reflect: { provide() {} },
     effect(fn) { return fn(); },
     on(name, handler) { listeners.set(name, handler); return () => listeners.delete(name); },
     logger: { warn() {} },
@@ -45,7 +46,7 @@ function fakeCtx() {
 
 /** 一个以临时目录为根的完整服务实例。 */
 function service(root) {
-  const Service = createLubricService(class {}, { root, autoCompact: false });
+  const Service = createLubricService({ root, autoCompact: false });
   return new Service(fakeCtx());
 }
 
