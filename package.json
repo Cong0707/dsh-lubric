@@ -1,0 +1,49 @@
+{
+  "name": "dsh-lubric",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH 会话持久化与加载加速层（对标 Minecraft 的 Lithium / Sodium）：磁盘格式零变更的旁路加速。",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "files": [
+    "lib/",
+    "native/lubric-native/src/",
+    "native/lubric-native/Cargo.toml",
+    "native/lubric-native/target/release/*.node",
+    "cordis.patch.yml",
+    "docs/",
+    "README.md",
+    "README.zh.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.18.5"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "zstd",
+    "performance"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Cong0707/dsh-lubric.git"
+  },
+  "license": "MIT"
+}

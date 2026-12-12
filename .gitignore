@@ -1,0 +1,20 @@
+# 依赖
+node_modules/
+
+# Rust 构建产物
+native/*/target/
+*.node
+*.dll
+*.pdb
+Cargo.lock
+
+# 测试与基准产物
+fixtures/
+*.log
+
+# 缓存
+.lubric-cache/
+*.idx
+
+# 提交消息临时文件
+.git-msg.txt
