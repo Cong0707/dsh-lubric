@@ -190,3 +190,38 @@ function noise(length) {
   while (text.length < length) text += Math.random().toString(36).slice(2);
   return text.slice(0, length);
 }
+test('实时投递：缓冲里混入已落盘事件不会卡死', async (t) => {
+  const root = scratch(t);
+  const svc = service(root);
+  place(root, 'session-test-1', build([event(0), event(1)]));
+  const handle = await svc.open('session-test-1', 'write');
+  // 游标是 2：这两条低于游标的事件必须被丢弃，否则整批永远过不了校验。
+  handle.enqueueLive(event(0), () => {});
+  handle.enqueueLive(event(1), () => {});
+  handle.enqueueLive(event(2), () => {});
+  await handle.drainLive();
+  await handle.close();
+
+  const read = await svc.open('session-test-1', 'read');
+  const result = await read.read(0);
+  assert.deepEqual(result.events.map((e) => e.seq), [0, 1, 2]);
+  await read.close();
+});
+
+test('实时投递：跳号时用会话日志补缺口', async (t) => {
+  const root = scratch(t);
+  const svc = service(root);
+  place(root, 'session-test-1', build([event(0)]));
+  const handle = await svc.open('session-test-1', 'write');
+  // 宿主只投递已发布事件：直接送到 seq 3，前两条要靠 snapshotEvents 补齐。
+  const published = [event(1), event(2), event(3)];
+  const session = { snapshotEvents: (from) => published.slice(from - 1) };
+  handle.enqueueLive(event(3), () => {}, session);
+  await handle.drainLive();
+  await handle.close();
+
+  const read = await svc.open('session-test-1', 'read');
+  const result = await read.read(0);
+  assert.deepEqual(result.events.map((e) => e.seq), [0, 1, 2, 3]);
+  await read.close();
+});
