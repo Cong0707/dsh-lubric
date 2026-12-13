@@ -275,6 +275,8 @@ pub fn validate_surface(db_path: String, session_id: String) -> Result<u32> {
             Ok::<(), napi::Error>(())
         })?;
     // 阶段四：完整 surface 折叠。
+    // 需要回看事件内容的深度校验（developer 头、tool/result 改写）先记账，循环后统一处理。
+    let mut pending_checks: Vec<(i64, Vec<i64>, String)> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         let seq = index as i64;
         state.event_types.insert(seq, row.ty.clone());
@@ -298,6 +300,9 @@ pub fn validate_surface(db_path: String, session_id: String) -> Result<u32> {
                 }
                 let shadowed: Vec<i64> = state.nodes[start_idx..=end_idx].to_vec();
                 assert_source_event_references(seq, &row.ty, row.source_seqs.as_deref(), &shadowed)?;
+                if row.ty == "tool/result" || row.ty == "developer/message" {
+                    pending_checks.push((seq, shadowed.clone(), row.ty.clone()));
+                }
                 if start_idx == 0 {
                     let head_is_system = state.nodes.first()
                         .and_then(|head| state.event_types.get(head))
@@ -309,6 +314,28 @@ pub fn validate_surface(db_path: String, session_id: String) -> Result<u32> {
                 }
                 state.nodes.splice(start_idx..=end_idx, std::iter::once(seq));
             }
+        }
+    }
+    // 深度校验：developer 头与 tool/result 改写需要回看事件内容。
+    // 回看方需要完整事件（type + data），payload 单独解码不够。
+    let read_event = |target: i64| -> Option<Value> {
+        let row = rows.get(target as usize)?;
+        let data = decode_payload(row).ok()?;
+        Some(serde_json::json!({ "type": row.ty, "data": data }))
+    };
+    let read_header = |target: i64| -> Option<Value> {
+        rows.get(target as usize)
+            .filter(|row| row.ty == "request/header")
+            .and_then(|row| decode_payload(row).ok())
+    };
+    for (seq, shadowed, ty) in pending_checks {
+        let Some(row) = rows.get(seq as usize) else { continue; };
+        let data = decode_payload(row)?;
+        if ty == "tool/result" {
+            assert_tool_result_rewrite(&ty, &data, &shadowed, &read_event)?;
+        }
+        if ty == "developer/message" {
+            assert_developer_header(seq, &ty, &data, &read_header)?;
         }
     }
     Ok(rows.len() as u32)
