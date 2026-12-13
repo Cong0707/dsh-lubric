@@ -944,5 +944,6 @@ pub fn bench_decode_only(&self) -> Result<f64> {
 // napi 导出层：存储实现见 store/ 模块。
 pub use store::{append_events, detect_backend, read_events, Events};
 pub use store::jsonl::jsonl_scan_file;
+pub use store::sqlite::sqlite_import_session;
 
 mod store;

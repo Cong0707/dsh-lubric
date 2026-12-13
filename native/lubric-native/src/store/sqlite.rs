@@ -196,6 +196,84 @@ pub fn append_events(db_path: &str, session_id: &str, lines: &[u8]) -> Result<u3
       .map_err(|e| napi::Error::from_reason(format!("insert seq {seq} 失败: {e}")))?;
     written += 1;
   }
+  drop(insert);
+  tx.commit().map_err(|e| napi::Error::from_reason(format!("commit: {e}")))?;
+  Ok(written)
+}
+
+/// 把一个会话整体导入 SQLite：建 Segment、写会话行、批量插入事件。
+///
+/// 供 JSONL → SQLite 迁移使用。整个过程在一个事务里，失败不会留下半个会话。
+/// @param db_path 数据库路径
+/// @param session_id 会话 id
+/// @param header_json 会话 header 的 JSON 文本
+/// @param lines 事件 JSON 行（以 \n 分隔，不含 header 行）
+/// @returns 写入的事件条数
+#[napi]
+pub fn sqlite_import_session(db_path: String, session_id: String, header_json: Buffer, lines: Buffer) -> Result<u32> {
+  let conn = rusqlite::Connection::open(&db_path)
+    .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
+  conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
+    .map_err(|e| napi::Error::from_reason(format!("pragma: {e}")))?;
+  let header_text = std::str::from_utf8(header_json.as_ref())
+    .map_err(|e| napi::Error::from_reason(format!("header 不是 UTF-8: {e}")))?;
+  // 建会话需要的字段：继承切点、创建时间等都在 header 里。
+  let header_value: serde_json::Value = serde_json::from_str(header_text)
+    .map_err(|e| napi::Error::from_reason(format!("header 解析失败: {e}")))?;
+  let inherited: i64 = header_value.get("inheritedEventCount").and_then(|v| v.as_i64()).unwrap_or(0);
+  let tx = conn.unchecked_transaction()
+    .map_err(|e| napi::Error::from_reason(format!("tx: {e}")))?;
+  let next_segment: i64 = tx
+    .query_row("select coalesce(max(segment_id), 0) + 1 from segments", [], |row| row.get(0))
+    .map_err(|e| napi::Error::from_reason(format!("next segment: {e}")))?;
+  let segment_uuid = format!("import-{}-{}", session_id, next_segment);
+  tx.execute("insert into segments (segment_id, segment_uuid, parent_id, base_seq) values (?1, ?2, null, 0)",
+    rusqlite::params![next_segment, segment_uuid])
+    .map_err(|e| napi::Error::from_reason(format!("insert segment: {e}")))?;
+  tx.execute("insert into sessions (session_id, header, head_segment_id, inherited_count) values (?1, ?2, ?3, ?4)",
+    rusqlite::params![session_id, header_text, next_segment, inherited])
+    .map_err(|e| napi::Error::from_reason(format!("insert session: {e}")))?;
+  let mut insert = tx
+    .prepare("insert into events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) values (?1,?2,?3,?4,?5,?6,?7,?8,?9)")
+    .map_err(|e| napi::Error::from_reason(format!("insert stmt: {e}")))?;
+  let mut written = 0u32;
+  for line in lines.split(|b| *b == b'\n') {
+    let line = line.trim_ascii();
+    if line.is_empty() { continue; }
+    let value: serde_json::Value = serde_json::from_slice(line)
+      .map_err(|e| napi::Error::from_reason(format!("事件 JSON 解析失败: {e}")))?;
+    let object = value.as_object().ok_or_else(|| napi::Error::from_reason("事件不是对象".to_string()))?;
+    let seq = object.get("seq").and_then(|v| v.as_i64()).ok_or_else(|| napi::Error::from_reason("缺少 seq".to_string()))?;
+    let ty = object.get("type").and_then(|v| v.as_str()).ok_or_else(|| napi::Error::from_reason("缺少 type".to_string()))?;
+    let time = object.get("time").and_then(|v| v.as_i64()).ok_or_else(|| napi::Error::from_reason("缺少 time".to_string()))?;
+    let data = object.get("data").ok_or_else(|| napi::Error::from_reason("缺少 data".to_string()))?;
+    let payload = serde_json::to_string(data)
+      .map_err(|e| napi::Error::from_reason(format!("payload 序列化失败: {e}")))?;
+    let surface: Option<String> = match object.get("surfaceOp") {
+      Some(serde_json::Value::String(s)) => Some(s.clone()),
+      Some(v) => Some(serde_json::to_string(v).map_err(|e| napi::Error::from_reason(format!("surfaceOp: {e}")))?),
+      None => None,
+    };
+    let sources: Option<String> = match object.get("sourceEventSeqs") {
+      Some(v) => Some(serde_json::to_string(v).map_err(|e| napi::Error::from_reason(format!("sourceEventSeqs: {e}")))?),
+      None => None,
+    };
+    let ignorable: Option<i64> = if object.get("ignorable").and_then(|v| v.as_bool()) == Some(true) { Some(1) } else { None };
+    let bytes = payload.as_bytes();
+    let (codec, stored): (i64, rusqlite::types::Value) = if bytes.len() >= 1024 {
+      match zstd::bulk::compress(bytes, 3) {
+        Ok(compressed) if compressed.len() < bytes.len() => (1, rusqlite::types::Value::Blob(compressed)),
+        _ => (0, rusqlite::types::Value::Text(payload.clone())),
+      }
+    } else {
+      (0, rusqlite::types::Value::Text(payload.clone()))
+    };
+    insert
+      .execute(rusqlite::params![next_segment, seq, ty, time, surface, sources, ignorable, codec, stored])
+      .map_err(|e| napi::Error::from_reason(format!("insert seq {seq} 失败: {e}")))?;
+    written += 1;
+  }
+  drop(insert);
   tx.commit().map_err(|e| napi::Error::from_reason(format!("commit: {e}")))?;
   Ok(written)
 }
