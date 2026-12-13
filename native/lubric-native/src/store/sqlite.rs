@@ -64,6 +64,14 @@ pub fn read_events(db_path: &str, session_id: &str) -> Result<crate::store::Even
       let ty: String = row.get(1).map_err(|e| napi::Error::from_reason(format!("type: {e}")))?;
       let time: i64 = row.get(2).map_err(|e| napi::Error::from_reason(format!("time: {e}")))?;
       let codec: i64 = row.get(3).map_err(|e| napi::Error::from_reason(format!("codec: {e}")))?;
+      // 254 = 冷归档（payload 在别处）、255 = schema 升级读不懂的占位行。
+      // 两者都要求上层先 warm 或直接放弃，绝不能被当成压缩数据去解压。
+      if codec == 254 || codec == 255 {
+        return Err(napi::Error::from_reason(format!(
+          "session \"{session_id}\" event seq {seq} is {}; warm or skip it before reading",
+          if codec == 254 { "cold-archived" } else { "unreadable" }
+        )));
+      }
       let surface: Option<String> = row.get(4).map_err(|e| napi::Error::from_reason(format!("surface: {e}")))?;
       let sources: Option<String> = row.get(5).map_err(|e| napi::Error::from_reason(format!("sources: {e}")))?;
       let ignorable: Option<i64> = row.get(6).map_err(|e| napi::Error::from_reason(format!("ignorable: {e}")))?;
@@ -398,6 +406,9 @@ pub fn read_window(db_path: &str, session_id: &str, offset: i64, length: i64) ->
       let ty: String = row.get(1).map_err(|e| napi::Error::from_reason(format!("type: {e}")))?;
       let time: i64 = row.get(2).map_err(|e| napi::Error::from_reason(format!("time: {e}")))?;
       let codec: i64 = row.get(3).map_err(|e| napi::Error::from_reason(format!("codec: {e}")))?;
+      if codec == 254 || codec == 255 {
+        return Err(napi::Error::from_reason(format!("session \"{session_id}\" has a non-inline event; warm or skip it before reading")));
+      }
       let surface: Option<String> = row.get(4).map_err(|e| napi::Error::from_reason(format!("surface: {e}")))?;
       let sources: Option<String> = row.get(5).map_err(|e| napi::Error::from_reason(format!("sources: {e}")))?;
       let ignorable: Option<i64> = row.get(6).map_err(|e| napi::Error::from_reason(format!("ignorable: {e}")))?;
