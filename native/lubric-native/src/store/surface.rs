@@ -127,12 +127,33 @@ fn repair_surrogates(text: &str) -> String {
     out
 }
 
+// 32 核上每个线程复用一个解压器：zstd 的 Decompressor 内部有工作区分配，
+// 逐事件新建会把并行收益吃掉。
+thread_local! {
+    static TLS_DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// 用线程局部解压器解开一个 zstd 块。
+fn decompress_block(bytes: &[u8]) -> Result<Vec<u8>> {
+    TLS_DECOMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(zstd::bulk::Decompressor::new()
+                .map_err(|e| err(format!("解压器初始化失败: {e}")))?);
+        }
+        let decompressor = slot.as_mut().expect("解压器已初始化");
+        decompressor
+            .decompress(bytes, 1 << 26)
+            .map_err(|e| err(format!("payload 解压失败: {e}")))
+    })
+}
+
 /// 解码一行事件的 payload（仅在被真正需要时调用）。
 fn decode_payload(row: &EventRow) -> Result<Value> {
     let bytes = match row.codec {
         0 => row.data.clone(),
-        1 => zstd::bulk::decompress(&row.data, 1 << 26)
-            .map_err(|e| err(format!("payload 解压失败: {e}")))?,
+        1 => decompress_block(&row.data)?,
         254 | 255 => return Err(err("冷归档或不可读事件，需要先 warm".to_string())),
         other => return Err(err(format!("未知 codec {other}"))),
     };
@@ -632,4 +653,234 @@ fn is_absolute_path(path: &str) -> bool {
         return bytes[0].is_ascii_alphabetic();
     }
     path.starts_with("\\\\")
+}
+/// 判断消息事件类型（对应 isMessageEventType）。
+fn is_message_event_type(ty: &str) -> bool {
+    matches!(ty, "developer/message" | "system/message" | "user/message" | "assistant/message" | "tool/result")
+}
+
+/// 消息类型到角色的映射。
+fn message_role(ty: &str) -> &'static str {
+    match ty {
+        "system/message" => "system",
+        "developer/message" => "developer",
+        "user/message" => "user",
+        "assistant/message" => "assistant",
+        "tool/result" => "tool",
+        _ => "",
+    }
+}
+
+/// 配置里是否有 provider/model（对应 hasProviderModel）。
+fn has_provider_model(value: Option<&Value>) -> bool {
+    let Some(record) = value.and_then(|value| value.as_object()) else { return false; };
+    let provider = record.get("provider").and_then(|value| value.as_str());
+    let model = record.get("model").and_then(|value| value.as_str());
+    provider.map(|text| !text.is_empty()).unwrap_or(false) && model.map(|text| !text.is_empty()).unwrap_or(false)
+}
+
+/// 校验 assistant/attempt 的结算字段（对应 assertAssistantSettlementShape）。
+fn assert_assistant_settlement_shape(data: Option<&Value>, subject: &str) -> Result<()> {
+    let Some(record) = data.and_then(|value| value.as_object()) else {
+        return Err(err(format!("seed {subject} has invalid settlement fields")));
+    };
+    let turn = record.get("turn").and_then(|value| value.as_i64());
+    let step = record.get("step").and_then(|value| value.as_i64());
+    let stream = record.get("stream").map(|value| value.is_array()).unwrap_or(false);
+    if turn.map(|value| value < 0).unwrap_or(true) || step.map(|value| value < 0).unwrap_or(true) || !stream {
+        return Err(err(format!("seed {subject} has invalid settlement fields")));
+    }
+    Ok(())
+}
+
+/// 校验系统消息的段归属（对应 assertSystemSectionMetadata）。
+fn assert_system_section_metadata(source: &Value, content: Option<&Value>, subject: &str) -> Result<()> {
+    let Some(record) = source.as_object() else {
+        return Err(err(format!("{subject} has invalid system section attribution")));
+    };
+    for marker in ["complete", "reset"] {
+        if let Some(value) = record.get(marker) {
+            if value.as_bool() != Some(true) {
+                return Err(err(format!("{subject} has invalid {marker} system prompt marker")));
+            }
+        }
+    }
+    let Some(sections) = record.get("sections") else {
+        if record.get("reset").is_some() {
+            return Err(err(format!("{subject} requires system section attribution")));
+        }
+        return Ok(());
+    };
+    let Some(sections) = sections.as_array() else {
+        return Err(err(format!("{subject} has invalid system section attribution")));
+    };
+    let Some(content) = content.and_then(|value| value.as_array()) else {
+        return Err(err(format!("{subject} has invalid system section attribution")));
+    };
+    for block in content {
+        let valid = block.get("type").and_then(|value| value.as_str()) == Some("text")
+            && block.get("text").and_then(|value| value.as_str()).is_some();
+        if !valid {
+            return Err(err(format!("{subject} has invalid system section attribution")));
+        }
+    }
+    let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut indices: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for section in sections {
+        let Some(entry) = section.as_object() else {
+            return Err(err(format!("{subject} has invalid system section attribution")));
+        };
+        let Some(name) = entry.get("name").and_then(|value| value.as_str()).filter(|value| !value.is_empty()) else {
+            return Err(err(format!("{subject} has invalid system section attribution")));
+        };
+        let state = entry.get("state").and_then(|value| value.as_str());
+        if state != Some("active") && state != Some("retired") {
+            return Err(err(format!("{subject} has invalid system section attribution")));
+        }
+        if state == Some("active") {
+            let order = entry.get("order").and_then(|value| value.as_f64());
+            if order.map(|value| !value.is_finite()).unwrap_or(true) {
+                return Err(err(format!("{subject} has invalid system section attribution")));
+            }
+        }
+        let content_index = entry.get("contentIndex");
+        if state == Some("retired") && content_index.is_some() {
+            return Err(err(format!("{subject} has invalid system section attribution")));
+        }
+        let mut references: Vec<&Value> = Vec::new();
+        if state == Some("active") {
+            if let Some(index) = content_index { references.push(index); }
+        }
+        if let Some(notices) = entry.get("noticeIndex") {
+            let Some(notices) = notices.as_array() else {
+                return Err(err(format!("{subject} has invalid system section attribution")));
+            };
+            references.extend(notices.iter());
+        }
+        if !names.insert(name.to_string()) {
+            return Err(err(format!("{subject} has invalid system section attribution")));
+        }
+        for reference in references {
+            let Some(index) = reference.as_i64().filter(|value| *value >= 0) else {
+                return Err(err(format!("{subject} has invalid system section attribution")));
+            };
+            if index >= content.len() as i64 || !indices.insert(index) {
+                return Err(err(format!("{subject} has invalid system section attribution")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 校验消息事件的形状（对应 assertMessageEventShape）。
+fn assert_message_event_shape(ty: &str, data: Option<&Value>, subject: &str) -> Result<()> {
+    if !is_message_event_type(ty) { return Ok(()); }
+    let message = if ty == "user/message" { data } else { data.and_then(|value| value.get("message")) };
+    let Some(message) = message.filter(|value| value.is_object()) else {
+        return Err(err(format!("{subject} lacks an identified message")));
+    };
+    let id = message.get("id").and_then(|value| value.as_str());
+    if id.map(|value| value.is_empty()).unwrap_or(true) {
+        return Err(err(format!("{subject} lacks an identified message")));
+    }
+    let role = message.get("role").and_then(|value| value.as_str());
+    if role != Some(message_role(ty)) {
+        return Err(err(format!("{subject} message must have role \"{}\"", message_role(ty))));
+    }
+    let Some(source) = message.get("source").filter(|value| value.is_object()) else {
+        return Err(err(format!("{subject} message has invalid source")));
+    };
+    let kind = source.get("kind").and_then(|value| value.as_str());
+    if kind.map(|value| value.is_empty()).unwrap_or(true) {
+        return Err(err(format!("{subject} message has invalid source")));
+    }
+    if !message.get("content").map(|value| value.is_array()).unwrap_or(false) {
+        return Err(err(format!("{subject} message has invalid content")));
+    }
+    if ty == "system/message" {
+        if kind != Some("system-prompt") {
+            return Err(err(format!("{subject} message must have system-prompt source")));
+        }
+        assert_system_section_metadata(source, message.get("content"), subject)?;
+        return Ok(());
+    }
+    if ty == "assistant/message" {
+        if kind != Some("model") || !has_provider_model(Some(source)) {
+            return Err(err(format!("{subject} message must have model source")));
+        }
+        return Ok(());
+    }
+    if ty != "tool/result" { return Ok(()); }
+    let call_id = source.get("callId").and_then(|value| value.as_str());
+    if kind != Some("tool") || call_id.map(|value| value.is_empty()).unwrap_or(true) {
+        return Err(err(format!("{subject} message must have tool source")));
+    }
+    if message.get("toolCallId").and_then(|value| value.as_str()) != call_id {
+        return Err(err(format!("{subject} message has mismatched tool call ids")));
+    }
+    Ok(())
+}
+
+/// 校验 adapterDefaults（对应 assertAdapterDefaults）。
+fn assert_adapter_defaults(value: Option<&Value>, config: &Value, subject: &str) -> Result<()> {
+    let Some(value) = value else { return Ok(()); };
+    let Some(defaults) = value.as_object() else {
+        return Err(err(format!("seed request/header at index {subject} has invalid adapterDefaults")));
+    };
+    let allowed = ["reasoningEffort", "maxTokens"];
+    for (key, marker) in defaults {
+        if !allowed.contains(&key.as_str()) || marker.as_bool() != Some(true) {
+            return Err(err(format!("seed request/header at index {subject} has invalid adapterDefaults")));
+        }
+    }
+    let config_object = config.as_object();
+    if defaults.get("reasoningEffort").is_some() && config_object.and_then(|value| value.get("reasoningEffort")).is_none() {
+        return Err(err(format!("seed request/header at index {subject} has invalid adapterDefaults")));
+    }
+    if defaults.get("maxTokens").is_some() && config_object.and_then(|value| value.get("maxTokens")).is_none() {
+        return Err(err(format!("seed request/header at index {subject} has invalid adapterDefaults")));
+    }
+    Ok(())
+}
+
+/// 校验 LLM 形状（对应 assertCurrentLlmShape）。
+fn assert_current_llm_shape(ty: &str, data: Option<&Value>, index: i64) -> Result<()> {
+    let record = data.filter(|value| value.is_object());
+    if ty == "request/header" {
+        let Some(header) = record.and_then(|value| value.get("header")).filter(|value| value.is_object()) else {
+            return Err(err(format!("seed request/header at index {index} lacks provider/model")));
+        };
+        let Some(config) = header.get("config") else {
+            return Err(err(format!("seed request/header at index {index} lacks provider/model")));
+        };
+        if !has_provider_model(Some(config)) {
+            return Err(err(format!("seed request/header at index {index} lacks provider/model")));
+        }
+        if let Some(effort) = config.get("reasoningEffort") {
+            let valid = effort.as_str().map(|value| !value.is_empty()).unwrap_or(false);
+            if !valid {
+                return Err(err(format!("seed request/header at index {index} has an invalid reasoningEffort")));
+            }
+        }
+        assert_adapter_defaults(header.get("adapterDefaults"), config, &index.to_string())?;
+        let reason = record.and_then(|value| value.get("reason")).and_then(|value| value.as_str());
+        if !matches!(reason, Some("initial") | Some("resume") | Some("change") | Some("series")) {
+            return Err(err(format!("seed request/header at index {index} has an invalid reason")));
+        }
+        if let Some(starts) = record.and_then(|value| value.get("startsSeries")) {
+            if starts.as_bool() != Some(true) {
+                return Err(err(format!("seed request/header at index {index} has an invalid startsSeries marker")));
+            }
+        }
+    }
+    if ty == "assistant/attempt" {
+        assert_assistant_settlement_shape(record, ty)?;
+        return Ok(());
+    }
+    if !is_message_event_type(ty) { return Ok(()); }
+    assert_message_event_shape(ty, record, &format!("seed {ty} at index {index}"))?;
+    if ty == "assistant/message" {
+        assert_assistant_settlement_shape(record, ty)?;
+    }
+    Ok(())
 }
