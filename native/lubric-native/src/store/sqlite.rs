@@ -6,7 +6,6 @@
 use napi::bindgen_prelude::Buffer;
 use napi::Result;
 use napi_derive::napi;
-use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use zefiro::Decoder;
 
@@ -30,7 +29,6 @@ fn open_readonly(db_path: &str) -> Result<Connection> {
 /// @returns 每行结束偏移（u32）后接完整事件 JSON 文本
 pub fn read_events(db_path: &str, session_id: &str) -> Result<crate::store::Events> {
   use rayon::prelude::*;
-  use rusqlite::{Connection, OpenFlags};
   let conn = open_readonly(db_path)?;
   let mut seg = conn.prepare("select s.segment_id, p.end_seq from segments s join session_segments p on p.segment_id = s.segment_id where p.session_id = ?1 order by s.base_seq")
     .map_err(|e| napi::Error::from_reason(format!("seg stmt: {e}")))?;

@@ -117,8 +117,8 @@ fn scan_frames(buf: &[u8]) -> Result<(Vec<Frame>, Option<u32>)> {
   Ok((frames, None))
 }
 
-/// 帧间并行解压：每帧交给 rayon 线程池，帧内不再开多线程（避免线程超订）。
-/// 帧是独立可解的 zstd unit，这是唯一能真正吃满多核的地方。
+// 帧间并行解压：每帧交给 rayon 线程池，帧内不再开多线程（避免线程超订）。
+// 帧是独立可解的 zstd unit，这是唯一能真正吃满多核的地方。
 thread_local! {
   /// 每个工作线程复用一个 Decoder：zefiro 的 Decoder 内部有工作区分配，
   /// 逐帧新建会把并行收益全赔进去。

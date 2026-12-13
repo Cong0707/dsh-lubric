@@ -10,15 +10,6 @@ use napi::Result;
 use napi_derive::napi;
 use std::fs;
 
-/// JSONL 全量读取的结果：偏移表与明文分开返回，调用方据此逐行解析。
-#[napi(object)]
-pub struct JsonlEvents {
-  /// 每行结束偏移（u32 小端序列）。
-  pub ends: Buffer,
-  /// 拼接后的 UTF-8 明文。
-  pub text: Buffer,
-}
-
 /// 读出一个 JSONL 会话的完整内容。
 ///
 /// 末尾不完整的帧（崩溃留下的撕裂尾）会被截掉，调用方应据此重建写句柄。

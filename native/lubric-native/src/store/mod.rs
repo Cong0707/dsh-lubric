@@ -20,15 +20,6 @@ pub struct Events {
   pub text: Buffer,
 }
 
-/// 宿主实际使用的持久化后端。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Backend {
-  /// 每会话一个 `session.v4.jsonl.zstd` 帧文件。
-  Jsonl,
-  /// 所有会话共用一个 SQLite 数据库。
-  Sqlite,
-}
-
 /// 判定一个存储根目录下的后端类型。
 ///
 /// 依据是文件是否存在：SQLite 后端会在 `<root>/.segments/sessions.sqlite` 落库。
