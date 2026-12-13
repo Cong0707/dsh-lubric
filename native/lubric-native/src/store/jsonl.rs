@@ -74,7 +74,6 @@ pub fn jsonl_scan_file(path: String) -> Result<JsonlFileInfo> {
 pub fn append_events(path: &str, lines: &[u8]) -> Result<u32> {
   use std::fs::OpenOptions;
   use std::io::{Read, Seek, SeekFrom, Write};
-  // 1) 现有文件：扫帧，确定完整部分与撕裂尾。
   let mut file = OpenOptions::new()
     .read(true)
     .write(true)
@@ -84,6 +83,33 @@ pub fn append_events(path: &str, lines: &[u8]) -> Result<u32> {
   file.read_to_end(&mut existing)
     .map_err(|e| napi::Error::from_reason(format!("读取会话日志失败: {e}")))?;
   let (_frames, torn) = scan_frames(&existing)?;
+  // 撕裂帧里已经解出的事件必须先补写，否则它们会随截断永久丢失。
+  let recovered = match torn {
+    Some(start) => {
+      let mut decoder = Decoder::new();
+      decoder.set_threads(1);
+      let input = &existing[start as usize..];
+      let mut out: Vec<u8> = Vec::new();
+      let mut buf = vec![0u8; 1 << 20];
+      let mut ip = 0usize;
+      loop {
+        let progress = match decoder.decompress_stream(&input[ip..], &mut buf) {
+          Ok(progress) => progress,
+          Err(_) => break,
+        };
+        let written = progress.written();
+        if written > 0 { out.extend_from_slice(&buf[..written]); }
+        ip += progress.consumed();
+        if progress.frame_done() || (ip >= input.len() && written == 0) { break; }
+      }
+      // 只保留到最后一个换行：最后一行是崩溃时写了一半的残行。
+      match out.iter().rposition(|b| *b == b'\n') {
+        Some(pos) => { out.truncate(pos + 1); out }
+        None => Vec::new(),
+      }
+    }
+    None => Vec::new(),
+  };
   if let Some(start) = torn {
     file.set_len(start as u64)
       .map_err(|e| napi::Error::from_reason(format!("截断撕裂尾失败: {e}")))?;
@@ -93,9 +119,10 @@ pub fn append_events(path: &str, lines: &[u8]) -> Result<u32> {
     file.seek(SeekFrom::Start(existing.len() as u64))
       .map_err(|e| napi::Error::from_reason(format!("定位写入位置失败: {e}")))?;
   }
-  // 2) 规整批次：去掉空行，补足换行分隔；计算条数。
-  let mut plain: Vec<u8> = Vec::with_capacity(lines.len() + 64);
+  // 一帧之内：先补写恢复出的事件，再接新批次，保持顺序。
+  let mut plain: Vec<u8> = Vec::with_capacity(recovered.len() + lines.len() + 64);
   let mut count = 0u32;
+  plain.extend_from_slice(&recovered);
   for line in lines.split(|b| *b == b'\n') {
     let line = line.trim_ascii();
     if line.is_empty() { continue; }
@@ -103,18 +130,15 @@ pub fn append_events(path: &str, lines: &[u8]) -> Result<u32> {
     plain.push(b'\n');
     count += 1;
   }
-  if count == 0 { return Ok(0); }
-  // 3) 压缩成一帧并追加。level 3 与官方写入路径一致。
+  if plain.is_empty() { return Ok(0); }
   let frame = zstd::bulk::compress(&plain, 3)
     .map_err(|e| napi::Error::from_reason(format!("压缩失败: {e}")))?;
   file.write_all(&frame)
     .map_err(|e| napi::Error::from_reason(format!("追加帧失败: {e}")))?;
-  // 4) 落盘。追加语义要求这批事件在返回后已经持久。
   file.sync_all()
     .map_err(|e| napi::Error::from_reason(format!("fsync 失败: {e}")))?;
   Ok(count)
 }
-
 /// 从崩溃留下的撕裂帧里恢复完整事件。
 ///
 /// 流式解码允许输入在帧内结束：能解出多少就解出多少，最后半行丢弃。
