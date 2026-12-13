@@ -277,3 +277,75 @@ pub fn sqlite_import_session(db_path: String, session_id: String, header_json: B
   tx.commit().map_err(|e| napi::Error::from_reason(format!("commit: {e}")))?;
   Ok(written)
 }
+
+/// 列出一个 SQLite 存储里的全部会话，每行一个 {id, header} JSON。
+/// @param db_path 数据库路径
+/// @returns 每行一个会话 JSON
+pub fn list_sessions(db_path: &str) -> Result<Vec<u8>> {
+  let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
+  let mut stmt = conn.prepare("select session_id, header from session_heads order by session_id")
+    .map_err(|e| napi::Error::from_reason(format!("list stmt: {e}")))?;
+  let mut out: Vec<u8> = Vec::new();
+  let rows = stmt.query_map([], |row| {
+    let id: String = row.get(0)?;
+    let header: String = row.get(1)?;
+    Ok((id, header))
+  }).map_err(|e| napi::Error::from_reason(format!("list query: {e}")))?;
+  for row in rows {
+    let (id, header) = row.map_err(|e| napi::Error::from_reason(format!("list read: {e}")))?;
+    let record = serde_json::json!({ "id": id, "header": header });
+    out.extend_from_slice(record.to_string().as_bytes());
+    out.push(b'\n');
+  }
+  Ok(out)
+}
+
+/// 读一个 SQLite 会话的 header。
+/// @param db_path 数据库路径
+/// @param session_id 会话 id
+/// @returns header JSON；会话不存在时返回 null
+pub fn stat_session(db_path: &str, session_id: &str) -> Result<Option<String>> {
+  let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
+  let mut stmt = conn.prepare("select header from session_heads where session_id = ?1")
+    .map_err(|e| napi::Error::from_reason(format!("stat stmt: {e}")))?;
+  let mut rows = stmt.query([session_id])
+    .map_err(|e| napi::Error::from_reason(format!("stat query: {e}")))?;
+  match rows.next().map_err(|e| napi::Error::from_reason(format!("stat next: {e}")))? {
+    Some(row) => Ok(Some(row.get::<_, String>(0).map_err(|e| napi::Error::from_reason(format!("stat get: {e}")))?)),
+    None => Ok(None),
+  }
+}
+
+/// 在 SQLite 里新建一个空会话（Segment + sessions 行）。
+/// @param db_path 数据库路径
+/// @param header_json 会话 header 的 JSON 文本
+#[napi]
+pub fn sqlite_create_session(db_path: String, header_json: Buffer) -> Result<()> {
+  let conn = rusqlite::Connection::open(&db_path)
+    .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
+  conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
+    .map_err(|e| napi::Error::from_reason(format!("pragma: {e}")))?;
+  let header_text = std::str::from_utf8(header_json.as_ref())
+    .map_err(|e| napi::Error::from_reason(format!("header 不是 UTF-8: {e}")))?;
+  let header_value: serde_json::Value = serde_json::from_str(header_text)
+    .map_err(|e| napi::Error::from_reason(format!("header 解析失败: {e}")))?;
+  let id = header_value.get("id").and_then(|v| v.as_str())
+    .ok_or_else(|| napi::Error::from_reason("header 缺少 id".to_string()))?;
+  let inherited: i64 = header_value.get("inheritedEventCount").and_then(|v| v.as_i64()).unwrap_or(0);
+  let tx = conn.unchecked_transaction()
+    .map_err(|e| napi::Error::from_reason(format!("tx: {e}")))?;
+  let next_segment: i64 = tx
+    .query_row("select coalesce(max(segment_id), 0) + 1 from segments", [], |row| row.get(0))
+    .map_err(|e| napi::Error::from_reason(format!("next segment: {e}")))?;
+  let uuid = format!("create-{}-{}", id, next_segment);
+  tx.execute("insert into segments (segment_id, segment_uuid, parent_id, base_seq) values (?1, ?2, null, 0)",
+    rusqlite::params![next_segment, uuid])
+    .map_err(|e| napi::Error::from_reason(format!("insert segment: {e}")))?;
+  tx.execute("insert into sessions (session_id, header, head_segment_id, inherited_count) values (?1, ?2, ?3, ?4)",
+    rusqlite::params![id, header_text, next_segment, inherited])
+    .map_err(|e| napi::Error::from_reason(format!("insert session: {e}")))?;
+  tx.commit().map_err(|e| napi::Error::from_reason(format!("commit: {e}")))?;
+  Ok(())
+}

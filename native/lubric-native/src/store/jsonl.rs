@@ -188,15 +188,14 @@ pub fn jsonl_recover_torn_events(path: String) -> Result<crate::store::Events> {
 /// 遍历与头部解压都在原生侧：目录结构是 `<root>/<project>/session-<id>/session.v4.jsonl.zstd`。
 /// 只解压首帧，不读正文——列表操作不应付全量读取的钱。
 /// @param root 会话根目录
-/// @returns 每行一个 header JSON（含日志路径），行之间用 \n 分隔
-#[napi]
-pub fn jsonl_scan_directory(root: String) -> Result<Buffer> {
+/// @returns 每行一个 `{path, header}` JSON
+pub fn scan_directory_bytes(root: &str) -> Result<Vec<u8>> {
   use std::path::Path;
-  let root_path = Path::new(&root);
+  let root_path = Path::new(root);
   let mut out: Vec<u8> = Vec::new();
   let projects = match std::fs::read_dir(root_path) {
     Ok(entries) => entries,
-    Err(_) => return Ok(Buffer::from(out)),
+    Err(_) => return Ok(out),
   };
   let mut session_dirs: Vec<std::path::PathBuf> = Vec::new();
   for project in projects.flatten() {
@@ -207,7 +206,6 @@ pub fn jsonl_scan_directory(root: String) -> Result<Buffer> {
       let path = entry.path();
       if !path.is_dir() { continue; }
       let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-      // 跳过 SQLite 的元数据目录。
       if name.starts_with('.') { continue; }
       session_dirs.push(path);
     }
@@ -224,7 +222,6 @@ pub fn jsonl_scan_directory(root: String) -> Result<Buffer> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
     heads.push((log.to_string_lossy().to_string(), value));
   }
-  // 按 header 里的 createdAt 倒序，与官方列表顺序一致。
   heads.sort_by(|left, right| {
     let la = left.1.get("createdAt").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let ra = right.1.get("createdAt").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -235,5 +232,17 @@ pub fn jsonl_scan_directory(root: String) -> Result<Buffer> {
     out.extend_from_slice(record.to_string().as_bytes());
     out.push(b'\n');
   }
-  Ok(Buffer::from(out))
+  Ok(out)
+}
+/// 读一个 JSONL 会话的 header。
+/// @param path 会话日志路径
+/// @returns header JSON；文件不存在或头部不可解时返回 null
+pub fn stat_session(path: &str) -> Result<Option<String>> {
+  if !std::path::Path::new(path).exists() {
+    return Ok(None);
+  }
+  match crate::read_head(path) {
+    Some((_size, _mtime, text)) => Ok(Some(text)),
+    None => Ok(None),
+  }
 }

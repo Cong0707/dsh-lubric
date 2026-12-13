@@ -74,3 +74,35 @@ pub fn append_events(backend: String, target: String, id: String, lines: Buffer)
     _ => jsonl::append_events(&target, lines.as_ref()),
   }
 }
+/// 统一列表入口：按后端类型列出全部会话。
+///
+/// SQLite 的 `root` 是存储根目录（引擎自行定位数据库），JSONL 的 `root` 同为存储根目录。
+/// 返回每行一个 `{id, header, path}` JSON。
+/// @param backend `sqlite` 或 `jsonl`
+/// @param root 存储根目录
+/// @returns 每行一个会话 JSON
+#[napi]
+pub fn list_sessions(backend: String, root: String) -> Result<Buffer> {
+  let bytes = match backend.as_str() {
+    "sqlite" => {
+      let db = Path::new(&root).join(".segments").join("sessions.sqlite");
+      if !db.exists() { return Ok(Buffer::from(Vec::new())); }
+      sqlite::list_sessions(db.to_str().unwrap_or_default())?
+    }
+    _ => jsonl::scan_directory_bytes(&root)?,
+  };
+  Ok(Buffer::from(bytes))
+}
+
+/// 统一统计入口：读一个会话的 header。
+/// @param backend `sqlite` 或 `jsonl`
+/// @param target 数据库路径或会话日志路径
+/// @param id 会话 id（仅 SQLite 使用）
+/// @returns header JSON；会话不存在时返回 null
+#[napi]
+pub fn stat_session(backend: String, target: String, id: String) -> Result<Option<String>> {
+  match backend.as_str() {
+    "sqlite" => sqlite::stat_session(&target, &id),
+    _ => jsonl::stat_session(&target),
+  }
+}
