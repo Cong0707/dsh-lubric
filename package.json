@@ -25,6 +25,7 @@
     "lib/",
     "native/lubric-native/src/",
     "native/lubric-native/Cargo.toml",
+    "native/lubric-native/lubric_native.node",
     "cordis.patch.yml",
     "docs/",
     "README.md",
