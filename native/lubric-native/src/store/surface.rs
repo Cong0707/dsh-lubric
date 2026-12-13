@@ -891,3 +891,89 @@ fn assert_current_llm_shape(ty: &str, data: Option<&Value>, index: i64) -> Resul
     }
     Ok(())
 }
+/// 校验 developer/message 的 headerSeq 与工具增删（对应 assertDeveloperHeader）。
+///
+/// 需要回看更早的 request/header 事件，因此由调用方提供按 seq 取事件类型与 header.tools 的闭包。
+/// 这里只做结构判定：headerSeq 必须指向更早的 request/header，且 tool-addition 的 toolName
+/// 必须在该 header 的 tools 里唯一命中。
+fn assert_developer_header(
+    seq: i64,
+    ty: &str,
+    data: &Value,
+    read_header: &impl Fn(i64) -> Option<Value>,
+) -> Result<()> {
+    if ty != "developer/message" { return Ok(()); }
+    let Some(header_seq) = data.get("headerSeq").and_then(is_index) else { return Ok(()); };
+    if header_seq >= seq {
+        return Err(err("developer/message headerSeq must reference an earlier request/header".to_string()));
+    }
+    let Some(header_event) = read_header(header_seq) else {
+        return Err(err("developer/message headerSeq must reference an earlier request/header".to_string()));
+    };
+    let Some(blocks) = data.get("message").and_then(|value| value.get("content")).and_then(|value| value.as_array()) else {
+        return Ok(());
+    };
+    for block in blocks {
+        let Some(block) = block.as_object() else { continue; };
+        if block.get("type").and_then(|value| value.as_str()) != Some("tool-addition") { continue; }
+        let tool_name = block.get("toolName").and_then(|value| value.as_str()).unwrap_or("");
+        let tools = header_event
+            .get("header")
+            .and_then(|value| value.get("tools"))
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let matches: Vec<&Value> = tools
+            .iter()
+            .filter(|tool| tool.get("name").and_then(|value| value.as_str()) == Some(tool_name))
+            .collect();
+        if matches.len() != 1 {
+            return Err(err(format!(
+                "developer/message tool-addition \"{tool_name}\" must name exactly one tool in headerSeq {header_seq}"
+            )));
+        }
+        let description = matches[0].get("description").and_then(|value| value.as_str());
+        if description.is_none() {
+            return Err(err(format!(
+                "developer/message tool-addition \"{tool_name}\" must reference a described tool in headerSeq {header_seq}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 校验 tool/result 的 surface 替换只能改内容（对应 assertToolResultRewrite）。
+fn assert_tool_result_rewrite(
+    ty: &str,
+    data: &Value,
+    shadowed: &[i64],
+    read_event: &impl Fn(i64) -> Option<Value>,
+) -> Result<()> {
+    if ty != "tool/result" { return Ok(()); }
+    if shadowed.len() != 1 {
+        return Err(err("tool/result surface replacement must rewrite exactly one current node".to_string()));
+    }
+    let original_seq = shadowed[0];
+    let Some(original) = read_event(original_seq) else {
+        return Err(err("tool/result surface replacement must target a current tool/result".to_string()));
+    };
+    if original.get("type").and_then(|value| value.as_str()) != Some("tool/result") {
+        return Err(err("tool/result surface replacement must target a current tool/result".to_string()));
+    }
+    let Some(original_data) = original.get("data") else {
+        return Err(err("tool/result surface replacement must target a current tool/result".to_string()));
+    };
+    // 除 message.content 之外的所有字段必须一致（深比较）。
+    let mut left = original_data.clone();
+    let mut right = data.clone();
+    if let Some(map) = left.get_mut("message").and_then(|value| value.as_object_mut()) {
+        map.insert("content".to_string(), Value::Null);
+    }
+    if let Some(map) = right.get_mut("message").and_then(|value| value.as_object_mut()) {
+        map.insert("content".to_string(), Value::Null);
+    }
+    if left != right {
+        return Err(err("tool/result surface replacement may change only content".to_string()));
+    }
+    Ok(())
+}
