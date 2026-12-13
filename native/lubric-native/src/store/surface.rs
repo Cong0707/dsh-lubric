@@ -7,7 +7,8 @@
 //! 只有 image/offload 及其引用的消息需要内容，其余事件（assistant/message、
 //! tool/call、step/* 等）的 payload 全程不解析。SIMD 解析器用于少量必要的解码。
 
-use napi::Result;
+use napi::bindgen_prelude::AsyncTask;
+use napi::{Env, Result, Task};
 use napi_derive::napi;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -166,24 +167,57 @@ fn decode_payload(row: &EventRow) -> Result<Value> {
 /// @param db_path SQLite 数据库路径
 /// @param session_id 会话 id
 /// @returns 校验通过的事件条数
+/// 同步校验（兼容旧调用）。
 #[napi]
 pub fn validate_surface(db_path: String, session_id: String) -> Result<u32> {
-    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    validate_surface_impl(&db_path, &session_id)
+}
+
+/// 异步校验：交给 napi 的线程池，不阻塞 JS 主线程。
+///
+/// 校验是 CPU 密集的（读行 + 并行解压 + 解析），同步调用会让事件循环停摆，
+/// 多个会话请求只能串行；异步化之后它们可以并行吃满多核。
+#[napi]
+pub fn validate_surface_async(db_path: String, session_id: String) -> AsyncTask<ValidateSurfaceTask> {
+    AsyncTask::new(ValidateSurfaceTask { db_path, session_id })
+}
+
+/// napi 异步任务：在 Rust 线程池里执行校验。
+pub struct ValidateSurfaceTask {
+    db_path: String,
+    session_id: String,
+}
+
+impl Task for ValidateSurfaceTask {
+    type Output = u32;
+    type JsValue = u32;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        validate_surface_impl(&self.db_path, &self.session_id)
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+fn validate_surface_impl(db_path: &str, session_id: &str) -> Result<u32> {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
     let mut seg = conn
         .prepare("select s.segment_id, p.end_seq from segments s join session_segments p on p.segment_id = s.segment_id where p.session_id = ?1 order by s.base_seq")
         .map_err(|e| napi::Error::from_reason(format!("seg stmt: {e}")))?;
     let segments: Vec<(i64, i64)> = seg
-        .query_map([&session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
         .map_err(|e| napi::Error::from_reason(format!("seg query: {e}")))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| napi::Error::from_reason(format!("seg read: {e}")))?;
     // header 校验：id/version/createdAt/cwd 等字段必须与存储一致。
     let header_text: String = conn
-        .query_row("select header from sessions where session_id = ?1", [&session_id], |row| row.get(0))
+        .query_row("select header from sessions where session_id = ?1", [session_id], |row| row.get(0))
         .map_err(|e| napi::Error::from_reason(format!("header: {e}")))?;
     let header_value = parse_lenient(&header_text)?;
-    validate_session_header(&session_id, &header_value)?;
+    validate_session_header(session_id, &header_value)?;
     let mut stmt = conn
         .prepare("select seq, type, codec, surface_op, source_seqs, ignorable, data from events where segment_id = ?1 and seq < ?2 order by seq")
         .map_err(|e| napi::Error::from_reason(format!("ev stmt: {e}")))?;
