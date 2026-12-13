@@ -23,9 +23,8 @@ pub struct JsonlEvents {
 /// 末尾不完整的帧（崩溃留下的撕裂尾）会被截掉，调用方应据此重建写句柄。
 /// @param path 会话日志路径
 /// @returns 偏移表与明文
-#[napi]
-pub fn jsonl_read_full_events(path: String) -> Result<JsonlEvents> {
-  let bytes = fs::read(&path).map_err(|e| napi::Error::from_reason(format!("读文件失败: {e}")))?;
+pub fn read_events(path: &str) -> Result<crate::store::Events> {
+  let bytes = fs::read(path).map_err(|e| napi::Error::from_reason(format!("读文件失败: {e}")))?;
   if bytes.is_empty() {
     return Err(napi::Error::from_reason("会话日志为空".to_string()));
   }
@@ -36,7 +35,7 @@ pub fn jsonl_read_full_events(path: String) -> Result<JsonlEvents> {
   // 撕裂尾不参与读取：物理上不完整，逻辑上尚未提交。
   let plain = decode_frames_parallel(&bytes, &frames)?;
   let ends = line_ends(&plain);
-  Ok(JsonlEvents { ends, text: Buffer::from(plain) })
+  Ok(crate::store::Events { ends, text: Buffer::from(plain) })
 }
 /// 一个 JSONL 会话的文件信息：完整帧覆盖的字节数与行数。
 ///
@@ -71,15 +70,14 @@ pub fn jsonl_scan_file(path: String) -> Result<JsonlFileInfo> {
 /// @param path 会话日志路径
 /// @param lines 事件 JSON 行（以 \n 分隔）
 /// @returns 写入的事件条数
-#[napi]
-pub fn jsonl_append_events(path: String, lines: Buffer) -> Result<u32> {
+pub fn append_events(path: &str, lines: &[u8]) -> Result<u32> {
   use std::fs::OpenOptions;
   use std::io::{Read, Seek, SeekFrom, Write};
   // 1) 现有文件：扫帧，确定完整部分与撕裂尾。
   let mut file = OpenOptions::new()
     .read(true)
     .write(true)
-    .open(&path)
+    .open(path)
     .map_err(|e| napi::Error::from_reason(format!("打开会话日志失败: {e}")))?;
   let mut existing = Vec::new();
   file.read_to_end(&mut existing)

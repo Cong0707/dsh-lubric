@@ -16,16 +16,15 @@ use zefiro::Decoder;
 /// @param db_path 数据库路径
 /// @param session_id 会话 id
 /// @returns 每行结束偏移（u32）后接完整事件 JSON 文本
-#[napi]
-pub fn sqlite_read_full_events(db_path: String, session_id: String) -> Result<Buffer> {
+pub fn read_events(db_path: &str, session_id: &str) -> Result<crate::store::Events> {
   use rayon::prelude::*;
   use rusqlite::{Connection, OpenFlags};
-  let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+  let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
     .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
   let mut seg = conn.prepare("select s.segment_id, p.end_seq from segments s join session_segments p on p.segment_id = s.segment_id where p.session_id = ?1 order by s.base_seq")
     .map_err(|e| napi::Error::from_reason(format!("seg stmt: {e}")))?;
   let segments: Vec<(i64, i64)> = seg
-    .query_map([&session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+    .query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
     .map_err(|e| napi::Error::from_reason(format!("seg query: {e}")))?
     .collect::<std::result::Result<Vec<_>, _>>()
     .map_err(|e| napi::Error::from_reason(format!("seg read: {e}")))?;
@@ -134,10 +133,9 @@ pub fn sqlite_read_full_events(db_path: String, session_id: String) -> Result<Bu
     plain.extend_from_slice(b"}");
     ends.push(plain.len() as u32);
   }
-  let mut out: Vec<u8> = Vec::with_capacity(ends.len() * 4 + plain.len());
-  for end in &ends { out.extend_from_slice(&end.to_le_bytes()); }
-  out.extend_from_slice(&plain);
-  Ok(Buffer::from(out))
+  let mut ends_buf: Vec<u8> = Vec::with_capacity(ends.len() * 4);
+  for end in &ends { ends_buf.extend_from_slice(&end.to_le_bytes()); }
+  Ok(crate::store::Events { ends: Buffer::from(ends_buf), text: Buffer::from(plain) })
 }
 
 /// 试验：把事件追加写入 SQLite。编码规则与官方一致：
@@ -146,14 +144,13 @@ pub fn sqlite_read_full_events(db_path: String, session_id: String) -> Result<Bu
 /// @param session_id 会话 id
 /// @param lines 每行一个完整事件 JSON
 /// @returns 写入条数
-#[napi]
-pub fn sqlite_append_events(db_path: String, session_id: String, lines: Buffer) -> Result<u32> {
-  let conn = rusqlite::Connection::open(&db_path)
+pub fn append_events(db_path: &str, session_id: &str, lines: &[u8]) -> Result<u32> {
+  let conn = rusqlite::Connection::open(db_path)
     .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
   conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
     .map_err(|e| napi::Error::from_reason(format!("pragma: {e}")))?;
   let head: i64 = conn
-    .query_row("select head_segment_id from sessions where session_id = ?1", [&session_id], |row| row.get(0))
+    .query_row("select head_segment_id from sessions where session_id = ?1", [session_id], |row| row.get(0))
     .map_err(|e| napi::Error::from_reason(format!("head segment: {e}")))?;
   let mut insert = conn
     .prepare("insert into events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) values (?1,?2,?3,?4,?5,?6,?7,?8,?9)")
