@@ -4,6 +4,7 @@
 //! JSONL 文件里的每一行本身就是完整事件，不需要额外拼装。
 
 use crate::{decode_frames_parallel, line_ends, scan_frames};
+use zefiro::Decoder;
 use napi::bindgen_prelude::Buffer;
 use napi::Result;
 use napi_derive::napi;
@@ -112,4 +113,48 @@ pub fn append_events(path: &str, lines: &[u8]) -> Result<u32> {
   file.sync_all()
     .map_err(|e| napi::Error::from_reason(format!("fsync 失败: {e}")))?;
   Ok(count)
+}
+
+/// 从崩溃留下的撕裂帧里恢复完整事件。
+///
+/// 流式解码允许输入在帧内结束：能解出多少就解出多少，最后半行丢弃。
+/// 返回的事件必须原样补写回日志（写路径的恢复语义依赖它）。
+/// @param path 会话日志路径
+/// @returns 恢复出的完整行；没有撕裂帧时为空
+#[napi]
+pub fn jsonl_recover_torn_events(path: String) -> Result<crate::store::Events> {
+  let empty = || crate::store::Events { ends: Buffer::from(Vec::new()), text: Buffer::from(Vec::new()) };
+  let bytes = fs::read(&path).map_err(|e| napi::Error::from_reason(format!("读文件失败: {e}")))?;
+  let (_frames, torn) = scan_frames(&bytes)?;
+  let start = match torn {
+    Some(start) => start as usize,
+    None => return Ok(empty()),
+  };
+  let input = &bytes[start..];
+  if input.is_empty() { return Ok(empty()); }
+  let mut decoder = Decoder::new();
+  decoder.set_threads(1);
+  let mut out: Vec<u8> = Vec::new();
+  let mut buf = vec![0u8; 1 << 20];
+  let mut ip = 0usize;
+  loop {
+    let progress = match decoder.decompress_stream(&input[ip..], &mut buf) {
+      Ok(progress) => progress,
+      // 撕裂帧本身不保证能解完：已经解出的部分仍然有效。
+      Err(_) => break,
+    };
+    let written = progress.written();
+    if written > 0 { out.extend_from_slice(&buf[..written]); }
+    ip += progress.consumed();
+    if progress.frame_done() { break; }
+    if ip >= input.len() && written == 0 { break; }
+  }
+  // 最后一行可能不完整（崩溃发生在行中间），丢弃。
+  let complete = match out.iter().rposition(|b| *b == b'\n') {
+    Some(pos) => pos + 1,
+    None => return Ok(empty()),
+  };
+  out.truncate(complete);
+  let ends = line_ends(&out);
+  Ok(crate::store::Events { ends, text: Buffer::from(out) })
 }
