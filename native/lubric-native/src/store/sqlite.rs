@@ -13,7 +13,7 @@ use zefiro::Decoder;
 ///
 /// 64 MiB 页缓存 + 2 GiB 内存映射实测把全量读取从 4020 ms 压到 2869 ms（约 -29%）：
 /// 两者都在减少重复的页读取，而这是逐行绑定之外最大的一块开销。
-fn open_readonly(db_path: &str) -> Result<Connection> {
+pub(crate) fn open_readonly(db_path: &str) -> Result<Connection> {
   let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
     .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
   conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA mmap_size = 2000000000;")

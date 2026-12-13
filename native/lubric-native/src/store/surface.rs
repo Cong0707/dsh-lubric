@@ -7,8 +7,9 @@
 //! 只有 image/offload 及其引用的消息需要内容，其余事件（assistant/message、
 //! tool/call、step/* 等）的 payload 全程不解析。SIMD 解析器用于少量必要的解码。
 
+use crate::store::sqlite::open_readonly;
 use napi::bindgen_prelude::AsyncTask;
-use napi::{Env, Result, Task};
+use napi::{Env, JsBoolean, JsUnknown, Result, Task};
 use napi_derive::napi;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -1068,4 +1069,78 @@ fn validate_inherited_cut(header: &Value, inherited_count: i64, rows: &[EventRow
         return Err(err("seeded session constructor seed must equal its inherited prefix or mark its inherited cut".to_string()));
     }
     Ok(())
+}
+/// 实验：读前 `limit` 条事件，逐条解析并构造 V8 对象。
+///
+/// 目的：实测「Rust 解析 + N-API 构造对象」与「返回文本 + JS JSON.parse」的耗时对比。
+/// 构造走 napi 的 TypedArray/HiObject 路径，避免再次 JSON.parse。
+#[napi]
+pub fn read_objects_sample(
+    db_path: String,
+    session_id: String,
+    limit: u32,
+    env: Env,
+) -> Result<Vec<JsUnknown>> {
+    let conn = open_readonly(&db_path)?;
+    let mut seg = conn
+        .prepare("select s.segment_id, p.end_seq from segments s join session_segments p on p.segment_id = s.segment_id where p.session_id = ?1 order by s.base_seq")
+        .map_err(|e| napi::Error::from_reason(format!("seg stmt: {e}")))?;
+    let segments: Vec<(i64, i64)> = seg
+        .query_map([&session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|e| napi::Error::from_reason(format!("seg query: {e}")))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| napi::Error::from_reason(format!("seg read: {e}")))?;
+    let mut stmt = conn
+        .prepare("select codec, data from events where segment_id = ?1 and seq < ?2 order by seq limit ?3")
+        .map_err(|e| napi::Error::from_reason(format!("ev stmt: {e}")))?;
+    let mut out: Vec<JsUnknown> = Vec::new();
+    for (segment_id, end_seq) in segments {
+        let mut iter = stmt
+            .query([segment_id, end_seq, limit as i64])
+            .map_err(|e| napi::Error::from_reason(format!("ev query: {e}")))?;
+        while let Some(row) = iter.next().map_err(|e| napi::Error::from_reason(format!("ev next: {e}")))? {
+            let codec: i64 = row.get(0).map_err(|e| napi::Error::from_reason(format!("codec: {e}")))?;
+            let data: Vec<u8> = match codec {
+                0 => row.get::<_, String>(1).map_err(|e| napi::Error::from_reason(format!("data: {e}")))?.into_bytes(),
+                1 => row.get(1).map_err(|e| napi::Error::from_reason(format!("data: {e}")))?,
+                other => return Err(napi::Error::from_reason(format!("unexpected codec {other}"))),
+            };
+            let decoded = if codec == 1 { decompress_block(&data)? } else { data };
+            let mut bytes = decoded;
+            let value = simd_json::serde::from_slice::<Value>(&mut bytes)
+                .map_err(|e| napi::Error::from_reason(format!("payload 解析失败: {e}")))?;
+            out.push(value_to_js(&env, &value)?);
+            if out.len() >= limit as usize { break; }
+        }
+        if out.len() >= limit as usize { break; }
+    }
+    Ok(out)
+}
+
+/// 把 serde_json::Value 转成 napi 的 JsUnknown（递归构造对象/数组）。
+fn value_to_js(env: &Env, value: &Value) -> Result<JsUnknown> {
+    use napi::bindgen_prelude::*;
+    Ok(match value {
+        Value::Null => env.get_null()?.into_unknown(),
+        Value::Bool(b) => env.create_int32(i32::from(*b))?.into_unknown(),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() { env.create_int64(i)?.into_unknown() }
+            else { env.create_double(n.as_f64().unwrap_or(0.0))?.into_unknown() }
+        }
+        Value::String(s) => env.create_string(s)?.into_unknown(),
+        Value::Array(items) => {
+            let mut arr = env.create_array_with_length(items.len())?;
+            for (index, item) in items.iter().enumerate() {
+                arr.set_element(index as u32, value_to_js(env, item)?)?;
+            }
+            arr.into_unknown()
+        }
+        Value::Object(map) => {
+            let mut obj = env.create_object()?;
+            for (key, item) in map {
+                obj.set_named_property(key, value_to_js(env, item)?)?;
+            }
+            obj.into_unknown()
+        }
+    })
 }
