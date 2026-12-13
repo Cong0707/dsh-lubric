@@ -182,3 +182,58 @@ pub fn jsonl_recover_torn_events(path: String) -> Result<crate::store::Events> {
   let ends = line_ends(&out);
   Ok(crate::store::Events { ends, text: Buffer::from(out) })
 }
+
+/// 扫描一个存储根目录下的所有 JSONL 会话，读出各自的 header。
+///
+/// 遍历与头部解压都在原生侧：目录结构是 `<root>/<project>/session-<id>/session.v4.jsonl.zstd`。
+/// 只解压首帧，不读正文——列表操作不应付全量读取的钱。
+/// @param root 会话根目录
+/// @returns 每行一个 header JSON（含日志路径），行之间用 \n 分隔
+#[napi]
+pub fn jsonl_scan_directory(root: String) -> Result<Buffer> {
+  use std::path::Path;
+  let root_path = Path::new(&root);
+  let mut out: Vec<u8> = Vec::new();
+  let projects = match std::fs::read_dir(root_path) {
+    Ok(entries) => entries,
+    Err(_) => return Ok(Buffer::from(out)),
+  };
+  let mut session_dirs: Vec<std::path::PathBuf> = Vec::new();
+  for project in projects.flatten() {
+    let project_path = project.path();
+    if !project_path.is_dir() { continue; }
+    let Ok(entries) = std::fs::read_dir(&project_path) else { continue };
+    for entry in entries.flatten() {
+      let path = entry.path();
+      if !path.is_dir() { continue; }
+      let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+      // 跳过 SQLite 的元数据目录。
+      if name.starts_with('.') { continue; }
+      session_dirs.push(path);
+    }
+  }
+  let mut heads: Vec<(String, serde_json::Value)> = Vec::new();
+  for dir in session_dirs {
+    let candidates = [
+      dir.join("session.v4.jsonl.zstd"),
+      dir.join("session.v5.jsonl.zstd"),
+    ];
+    let log = candidates.iter().find(|p| p.exists());
+    let Some(log) = log else { continue };
+    let Some((_a, _b, text)) = crate::read_head(log.to_str().unwrap_or_default()) else { continue };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+    heads.push((log.to_string_lossy().to_string(), value));
+  }
+  // 按 header 里的 createdAt 倒序，与官方列表顺序一致。
+  heads.sort_by(|left, right| {
+    let la = left.1.get("createdAt").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let ra = right.1.get("createdAt").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    ra.partial_cmp(&la).unwrap_or(std::cmp::Ordering::Equal)
+  });
+  for (path, header) in heads {
+    let record = serde_json::json!({ "path": path, "header": header });
+    out.extend_from_slice(record.to_string().as_bytes());
+    out.push(b'\n');
+  }
+  Ok(Buffer::from(out))
+}
