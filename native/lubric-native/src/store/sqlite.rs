@@ -3,8 +3,8 @@
 //! 表结构、触发器、视图与官方完全一致，因此数据库文件双向兼容。
 //! 读路径一次完成「查行 → 并行解压 → 拼完整事件 JSON」；写路径按官方规则编码后入库。
 
-use napi::bindgen_prelude::Buffer;
-use napi::Result;
+use napi::bindgen_prelude::{AsyncTask, Buffer};
+use napi::{Env, Result, Task};
 use napi_derive::napi;
 use rusqlite::{Connection, OpenFlags};
 use zefiro::Decoder;
@@ -555,4 +555,35 @@ pub fn sqlite_read_window(
   let mut ends_buf: Vec<u8> = Vec::with_capacity(ends.len() * 4);
   for end in &ends { ends_buf.extend_from_slice(&end.to_le_bytes()); }
   Ok(crate::store::Events { ends: Buffer::from(ends_buf), text: Buffer::from(plain) })
+}
+/// 异步全量读取：读库与解压在 Rust 线程池执行，不阻塞 Node 事件循环。
+///
+/// 与 read_events 返回相同形状；调用方拿到结果后自行分块解析（并按块让出）。
+#[napi]
+pub fn read_events_async(
+  backend: String,
+  target: String,
+  id: String,
+) -> AsyncTask<ReadEventsTask> {
+  AsyncTask::new(ReadEventsTask { backend, target, id })
+}
+
+/// read_events_async 的异步任务体。
+pub struct ReadEventsTask {
+  backend: String,
+  target: String,
+  id: String,
+}
+
+impl Task for ReadEventsTask {
+  type Output = crate::store::Events;
+  type JsValue = crate::store::Events;
+
+  fn compute(&mut self) -> Result<Self::Output> {
+    crate::store::read_events(self.backend.clone(), self.target.clone(), self.id.clone())
+  }
+
+  fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+    Ok(output)
+  }
 }
