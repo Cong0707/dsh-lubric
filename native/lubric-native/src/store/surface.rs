@@ -157,6 +157,12 @@ pub fn validate_surface(db_path: String, session_id: String) -> Result<u32> {
         .map_err(|e| napi::Error::from_reason(format!("seg query: {e}")))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| napi::Error::from_reason(format!("seg read: {e}")))?;
+    // header 校验：id/version/createdAt/cwd 等字段必须与存储一致。
+    let header_text: String = conn
+        .query_row("select header from sessions where session_id = ?1", [&session_id], |row| row.get(0))
+        .map_err(|e| napi::Error::from_reason(format!("header: {e}")))?;
+    let header_value = parse_lenient(&header_text)?;
+    validate_session_header(&session_id, &header_value)?;
     let mut stmt = conn
         .prepare("select seq, type, codec, surface_op, source_seqs, ignorable, data from events where segment_id = ?1 and seq < ?2 order by seq")
         .map_err(|e| napi::Error::from_reason(format!("ev stmt: {e}")))?;
@@ -227,7 +233,20 @@ pub fn validate_surface(db_path: String, session_id: String) -> Result<u32> {
         };
         state.event_messages.insert(seq, EventMessage { message });
     }
-    // 阶段四：完整 surface 折叠。payload 已按需准备好，这里不再解析其它事件。
+    // 阶段三.五：并行校验需要 payload 的事件（surface 事件、request/header、tool/result）。
+    // 每个事件彼此独立，rayon 摊开；阶段四不再重复解析。
+    use rayon::prelude::*;
+    (0..rows.len())
+        .into_par_iter()
+        .try_for_each(|index| {
+            let row = &rows[index];
+            if is_surface_eligible(&row.ty) || row.ty == "request/header" || row.ty == "tool/result" {
+                let value = decode_payload(row)?;
+                validate_session_event_data(index as i64, &row.ty, &value)?;
+            }
+            Ok::<(), napi::Error>(())
+        })?;
+    // 阶段四：完整 surface 折叠。
     for (index, row) in rows.iter().enumerate() {
         let seq = index as i64;
         state.event_types.insert(seq, row.ty.clone());
@@ -450,4 +469,167 @@ fn offload_message_images(message: &Value, indexes: &[i64]) -> Result<Value> {
         map.insert("content".to_string(), Value::Array(out));
     }
     Ok(result)
+}
+/// 校验事件的 data 形状（对应 validateSessionEventData）。
+///
+/// 覆盖 surface 事件的消息形状与角色规则、request/header 的头部约束、tool/result 的错误标记。
+fn validate_session_event_data(seq: i64, ty: &str, data: &Value) -> Result<()> {
+    let subject = format!("{ty} at seq {seq}");
+    if is_surface_eligible(ty) && data.is_object() {
+        let message = if ty == "user/message" {
+            Some(data)
+        } else {
+            data.get("message")
+        };
+        if let Some(message) = message.filter(|value| value.is_object()) {
+            let role = message.get("role").and_then(|value| value.as_str());
+            let is_developer = ty == "developer/message";
+            if is_developer != (role == Some("developer")) {
+                return Err(err(format!("{subject} developer/message and developer role must occur together")));
+            }
+            let content = message.get("content").and_then(|value| value.as_array());
+            if role != Some("developer") {
+                if let Some(blocks) = content {
+                    for block in blocks {
+                        let ty = block.get("type").and_then(|value| value.as_str());
+                        if ty == Some("tool-addition") || ty == Some("tool-removal") {
+                            return Err(err(format!("{subject} tool-change blocks require developer role")));
+                        }
+                    }
+                }
+            }
+            if is_developer {
+                if let Some(blocks) = content {
+                    let mut has_additions = false;
+                    for block in blocks {
+                        let block_ty = block.get("type").and_then(|value| value.as_str());
+                        if block_ty != Some("tool-addition") && block_ty != Some("tool-removal") {
+                            continue;
+                        }
+                        let tool_name = block.get("toolName").and_then(|value| value.as_str());
+                        if tool_name.is_none() || tool_name == Some("") {
+                            return Err(err(format!("{subject} tool-addition/tool-removal requires a nonempty toolName")));
+                        }
+                        if block_ty == Some("tool-addition") {
+                            has_additions = true;
+                            if block.get("tool").is_some() {
+                                return Err(err(format!("{subject} tool-addition must omit inline tool definitions")));
+                            }
+                        }
+                    }
+                    let header_seq = data.get("headerSeq");
+                    if has_additions {
+                        if header_seq.and_then(is_index).is_none() {
+                            return Err(err(format!("{subject} requires headerSeq exactly when tool additions are present")));
+                        }
+                    } else if header_seq.is_some() {
+                        return Err(err(format!("{subject} requires headerSeq exactly when tool additions are present")));
+                    }
+                }
+            }
+        }
+    }
+    if ty == "request/header" {
+        if !data.is_object() {
+            return Err(err(format!("{subject} data must be an object")));
+        }
+        let Some(header) = data.get("header") else {
+            return Err(err(format!("{subject} header must be an object")));
+        };
+        if !header.is_object() {
+            return Err(err(format!("{subject} header must be an object")));
+        }
+        if header.get("system").is_some() {
+            return Err(err(format!("{subject} must omit header.system; use system/message")));
+        }
+        if let Some(tools) = header.get("tools").and_then(|value| value.as_array()) {
+            if tools.is_empty() {
+                return Err(err(format!("{subject} must omit empty tools")));
+            }
+        }
+        if let Some(defaults) = header.get("adapterDefaults").filter(|value| value.is_object()) {
+            if defaults.as_object().map(|map| map.is_empty()).unwrap_or(false) {
+                return Err(err(format!("{subject} must omit empty adapterDefaults")));
+            }
+        }
+    } else if ty == "tool/result" {
+        if !data.is_object() {
+            return Err(err(format!("{subject} data must be an object")));
+        }
+        let Some(error) = data.get("error") else { return Ok(()); };
+        if error.is_null() { return Ok(()); }
+        let Some(message) = data.get("message") else {
+            return Err(err(format!("{subject} error requires message.isError === true")));
+        };
+        if !message.is_object() || message.get("isError").and_then(|value| value.as_bool()) != Some(true) {
+            return Err(err(format!("{subject} error requires message.isError === true")));
+        }
+    }
+    Ok(())
+}
+/// 校验会话 header（对应 validateSessionHeader）。
+fn validate_session_header(id: &str, input: &Value) -> Result<()> {
+    let Some(record) = input.as_object() else {
+        return Err(err("session header is not a plain JSON record".to_string()));
+    };
+    if record.contains_key("seedLength") {
+        return Err(err("session header has invalid field \"seedLength\"".to_string()));
+    }
+    if record.get("version").and_then(|value| value.as_i64()) != Some(4) {
+        return Err(err(format!(
+            "session header version must be 4, got {}",
+            record.get("version").map(|value| value.to_string()).unwrap_or_else(|| "undefined".to_string())
+        )));
+    }
+    if record.get("id").and_then(|value| value.as_str()) != Some(id) {
+        return Err(err(format!(
+            "session header id \"{}\" does not match session id \"{id}\"",
+            record.get("id").and_then(|value| value.as_str()).unwrap_or("undefined")
+        )));
+    }
+    let created_at = record.get("createdAt").and_then(|value| value.as_i64());
+    if created_at.is_none() || created_at.unwrap_or(-1) < 0 {
+        return Err(err("session header createdAt must be a non-negative safe integer".to_string()));
+    }
+    if let Some(cwd) = record.get("cwd") {
+        let Some(path) = cwd.as_str() else {
+            return Err(err("session header cwd must be a string".to_string()));
+        };
+        if !is_absolute_path(path) {
+            return Err(err(format!("session header cwd must be an absolute path, got \"{path}\"")));
+        }
+    }
+    if record.get("parentSession").map(|value| !value.is_string()).unwrap_or(false) {
+        return Err(err("session header parentSession must be a string".to_string()));
+    }
+    if !record.get("isSeeded").map(|value| value.is_boolean()).unwrap_or(false) {
+        return Err(err("session header isSeeded must be a boolean".to_string()));
+    }
+    if let Some(origin) = record.get("origin") {
+        let value = origin.as_str();
+        if value != Some("subagent") && value != Some("side") && value != Some("rewind") {
+            return Err(err("session header origin must be \"subagent\", \"side\", or \"rewind\"".to_string()));
+        }
+    }
+    if let Some(depth) = record.get("delegationDepth") {
+        let valid = depth.as_i64().map(|value| value >= 0).unwrap_or(false);
+        if !valid {
+            return Err(err("session header delegationDepth must be a non-negative safe integer".to_string()));
+        }
+    }
+    if record.get("agentPreset").map(|value| !value.is_string()).unwrap_or(false) {
+        return Err(err("session header agentPreset must be a string".to_string()));
+    }
+    Ok(())
+}
+
+/// 判断字符串是否是绝对路径（对应 node:path 的 isAbsolute）。
+fn is_absolute_path(path: &str) -> bool {
+    if path.starts_with('/') { return true; }
+    // Windows 盘符或 UNC。
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        return bytes[0].is_ascii_alphabetic();
+    }
+    path.starts_with("\\\\")
 }
