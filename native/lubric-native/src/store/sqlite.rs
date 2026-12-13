@@ -1,0 +1,204 @@
+//! SQLite 后端：直接读写官方 v3 schema 的数据库。
+//!
+//! 表结构、触发器、视图与官方完全一致，因此数据库文件双向兼容。
+//! 读路径一次完成「查行 → 并行解压 → 拼完整事件 JSON」；写路径按官方规则编码后入库。
+
+use napi::bindgen_prelude::Buffer;
+use napi::Result;
+use napi_derive::napi;
+use rayon::prelude::*;
+use rusqlite::{Connection, OpenFlags};
+use zefiro::Decoder;
+/// 试验：原生侧读 SQLite → 并行解压 → 直接拼出完整事件 JSON。
+///
+/// `data` 列只是 payload，`seq`/`type`/`time` 是独立列；官方在 JS 里逐条组装。
+/// 这里在原生侧一次拼成完整事件，JS 只需 JSON.parse。
+/// @param db_path 数据库路径
+/// @param session_id 会话 id
+/// @returns 每行结束偏移（u32）后接完整事件 JSON 文本
+#[napi]
+pub fn sqlite_read_full_events(db_path: String, session_id: String) -> Result<Buffer> {
+  use rayon::prelude::*;
+  use rusqlite::{Connection, OpenFlags};
+  let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
+  let mut seg = conn.prepare("select s.segment_id, p.end_seq from segments s join session_segments p on p.segment_id = s.segment_id where p.session_id = ?1 order by s.base_seq")
+    .map_err(|e| napi::Error::from_reason(format!("seg stmt: {e}")))?;
+  let segments: Vec<(i64, i64)> = seg
+    .query_map([&session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+    .map_err(|e| napi::Error::from_reason(format!("seg query: {e}")))?
+    .collect::<std::result::Result<Vec<_>, _>>()
+    .map_err(|e| napi::Error::from_reason(format!("seg read: {e}")))?;
+  let mut stmt = conn.prepare("select seq, type, time, codec, surface_op, source_seqs, ignorable, data from events where segment_id = ?1 and seq < ?2 order by seq")
+    .map_err(|e| napi::Error::from_reason(format!("ev stmt: {e}")))?;
+  struct RowMeta {
+    start: usize,
+    end: usize,
+    seq: i64,
+    time: i64,
+    kind: u8,
+    surface: Option<String>,
+    sources: Option<String>,
+    ignorable: Option<i64>,
+    type_start: usize,
+    type_end: usize,
+  }
+  let mut raw: Vec<u8> = Vec::new();
+  let mut types: Vec<u8> = Vec::new();
+  let mut meta: Vec<RowMeta> = Vec::new();
+  for (segment_id, end_seq) in segments {
+    let mut iter = stmt.query([segment_id, end_seq])
+      .map_err(|e| napi::Error::from_reason(format!("ev query: {e}")))?;
+    while let Some(row) = iter.next().map_err(|e| napi::Error::from_reason(format!("ev next: {e}")))? {
+      let seq: i64 = row.get(0).map_err(|e| napi::Error::from_reason(format!("seq: {e}")))?;
+      let ty: String = row.get(1).map_err(|e| napi::Error::from_reason(format!("type: {e}")))?;
+      let time: i64 = row.get(2).map_err(|e| napi::Error::from_reason(format!("time: {e}")))?;
+      let codec: i64 = row.get(3).map_err(|e| napi::Error::from_reason(format!("codec: {e}")))?;
+      let surface: Option<String> = row.get(4).map_err(|e| napi::Error::from_reason(format!("surface: {e}")))?;
+      let sources: Option<String> = row.get(5).map_err(|e| napi::Error::from_reason(format!("sources: {e}")))?;
+      let ignorable: Option<i64> = row.get(6).map_err(|e| napi::Error::from_reason(format!("ignorable: {e}")))?;
+      let start = raw.len();
+      match row.get_ref(7).map_err(|e| napi::Error::from_reason(format!("data: {e}")))? {
+        rusqlite::types::ValueRef::Blob(b) => raw.extend_from_slice(b),
+        rusqlite::types::ValueRef::Text(t) => raw.extend_from_slice(t),
+        other => return Err(napi::Error::from_reason(format!("unexpected data type {}", other.data_type()))),
+      }
+      let type_start = types.len();
+      types.extend_from_slice(ty.as_bytes());
+      meta.push(RowMeta {
+        start,
+        end: raw.len(),
+        seq,
+        time,
+        kind: if codec == 0 { 0 } else { 1 },
+        surface,
+        sources,
+        ignorable,
+        type_start,
+        type_end: types.len(),
+      });
+    }
+  }
+  // 压缩行并行解压。
+  let zranges: Vec<(usize, usize)> = meta.iter()
+    .filter(|m| m.kind == 1)
+    .map(|m| (m.start, m.end))
+    .collect();
+  let inflated: Vec<std::result::Result<Vec<u8>, String>> = zranges
+    .par_iter()
+    .map(|(start, end)| {
+      let mut decoder = Decoder::new();
+      decoder.set_threads(1);
+      let mut out: Vec<u8> = Vec::new();
+      match decoder.decompress_into_vec(&raw[*start..*end], &mut out) {
+        Ok(_written) => Ok(out),
+        Err(e) => Err(format!("{e:?}")),
+      }
+    })
+    .collect();
+  let mut plain: Vec<u8> = Vec::with_capacity(raw.len() * 2);
+  let mut ends: Vec<u32> = Vec::with_capacity(meta.len());
+  let mut zi = 0usize;
+  for m in &meta {
+    plain.extend_from_slice(b"{\"seq\":");
+    plain.extend_from_slice(m.seq.to_string().as_bytes());
+    plain.extend_from_slice(b",\"type\":\"");
+    plain.extend_from_slice(&types[m.type_start..m.type_end]);
+    plain.extend_from_slice(b"\",\"time\":");
+    plain.extend_from_slice(m.time.to_string().as_bytes());
+    if let Some(surface) = &m.surface {
+      plain.extend_from_slice(b",\"surfaceOp\":");
+      if surface.trim_start().starts_with('{') {
+        plain.extend_from_slice(surface.as_bytes());
+      } else {
+        plain.extend_from_slice(b"\"");
+        plain.extend_from_slice(surface.as_bytes());
+        plain.extend_from_slice(b"\"");
+      }
+    }
+    if let Some(sources) = &m.sources {
+      plain.extend_from_slice(b",\"sourceEventSeqs\":");
+      plain.extend_from_slice(sources.as_bytes());
+    }
+    if m.ignorable == Some(1) {
+      plain.extend_from_slice(b",\"ignorable\":true");
+    }
+    plain.extend_from_slice(b",\"data\":");
+    if m.kind == 0 {
+      plain.extend_from_slice(&raw[m.start..m.end]);
+    } else {
+      let piece = inflated[zi].as_ref().map_err(|e| napi::Error::from_reason(format!("块 {zi}: {e}")))?;
+      plain.extend_from_slice(piece);
+      zi += 1;
+    }
+    plain.extend_from_slice(b"}");
+    ends.push(plain.len() as u32);
+  }
+  let mut out: Vec<u8> = Vec::with_capacity(ends.len() * 4 + plain.len());
+  for end in &ends { out.extend_from_slice(&end.to_le_bytes()); }
+  out.extend_from_slice(&plain);
+  Ok(Buffer::from(out))
+}
+
+/// 试验：把事件追加写入 SQLite。编码规则与官方一致：
+/// `data` 列存 payload 文本；超过 1024 字节且压缩后更小才用 zstd（codec=1）。
+/// @param db_path 数据库路径
+/// @param session_id 会话 id
+/// @param lines 每行一个完整事件 JSON
+/// @returns 写入条数
+#[napi]
+pub fn sqlite_append_events(db_path: String, session_id: String, lines: Buffer) -> Result<u32> {
+  let conn = rusqlite::Connection::open(&db_path)
+    .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
+  conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
+    .map_err(|e| napi::Error::from_reason(format!("pragma: {e}")))?;
+  let head: i64 = conn
+    .query_row("select head_segment_id from sessions where session_id = ?1", [&session_id], |row| row.get(0))
+    .map_err(|e| napi::Error::from_reason(format!("head segment: {e}")))?;
+  let mut insert = conn
+    .prepare("insert into events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) values (?1,?2,?3,?4,?5,?6,?7,?8,?9)")
+    .map_err(|e| napi::Error::from_reason(format!("insert stmt: {e}")))?;
+  let tx = conn.unchecked_transaction()
+    .map_err(|e| napi::Error::from_reason(format!("tx: {e}")))?;
+  let mut written = 0u32;
+  for line in lines.split(|b| *b == b'\n') {
+    let line = line.trim_ascii();
+    if line.is_empty() { continue; }
+    let value: serde_json::Value = serde_json::from_slice(line)
+      .map_err(|e| napi::Error::from_reason(format!("事件 JSON 解析失败: {e}")))?;
+    let object = value.as_object().ok_or_else(|| napi::Error::from_reason("事件不是对象".to_string()))?;
+    let seq = object.get("seq").and_then(|v| v.as_i64()).ok_or_else(|| napi::Error::from_reason("缺少 seq".to_string()))?;
+    let ty = object.get("type").and_then(|v| v.as_str()).ok_or_else(|| napi::Error::from_reason("缺少 type".to_string()))?;
+    let time = object.get("time").and_then(|v| v.as_i64()).ok_or_else(|| napi::Error::from_reason("缺少 time".to_string()))?;
+    let data = object.get("data").ok_or_else(|| napi::Error::from_reason("缺少 data".to_string()))?;
+    let payload = serde_json::to_string(data)
+      .map_err(|e| napi::Error::from_reason(format!("payload 序列化失败: {e}")))?;
+    let surface: Option<String> = match object.get("surfaceOp") {
+      Some(serde_json::Value::String(s)) => Some(s.clone()),
+      Some(v) => Some(serde_json::to_string(v).map_err(|e| napi::Error::from_reason(format!("surfaceOp: {e}")))?),
+      None => None,
+    };
+    let sources: Option<String> = match object.get("sourceEventSeqs") {
+      Some(v) => Some(serde_json::to_string(v).map_err(|e| napi::Error::from_reason(format!("sourceEventSeqs: {e}")))?),
+      None => None,
+    };
+    let ignorable: Option<i64> = if object.get("ignorable").and_then(|v| v.as_bool()) == Some(true) { Some(1) } else { None };
+    let bytes = payload.as_bytes();
+    // 与官方一致：超过 1024 字节且压缩后更小才用 zstd（level 3）。
+    // codec=0 必须存 TEXT、codec=1 必须存 BLOB，schema 的 CHECK 会拒绝不匹配的值。
+    let (codec, stored): (i64, rusqlite::types::Value) = if bytes.len() >= 1024 {
+      match zstd::bulk::compress(bytes, 3) {
+        Ok(compressed) if compressed.len() < bytes.len() => (1, rusqlite::types::Value::Blob(compressed)),
+        _ => (0, rusqlite::types::Value::Text(payload.clone())),
+      }
+    } else {
+      (0, rusqlite::types::Value::Text(payload.clone()))
+    };
+    insert
+      .execute(rusqlite::params![head, seq, ty, time, surface, sources, ignorable, codec, stored])
+      .map_err(|e| napi::Error::from_reason(format!("insert seq {seq} 失败: {e}")))?;
+    written += 1;
+  }
+  tx.commit().map_err(|e| napi::Error::from_reason(format!("commit: {e}")))?;
+  Ok(written)
+}

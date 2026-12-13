@@ -1,0 +1,117 @@
+//! JSONL 后端：每个会话一个 zstd 帧序列文件。
+//!
+//! 读路径一次完成「读文件 → 扫帧 → 并行解压 → 切行」，返回每行结束偏移与明文。
+//! JSONL 文件里的每一行本身就是完整事件，不需要额外拼装。
+
+use crate::{decode_frames_parallel, line_ends, scan_frames};
+use napi::bindgen_prelude::Buffer;
+use napi::Result;
+use napi_derive::napi;
+use std::fs;
+
+/// JSONL 全量读取的结果：偏移表与明文分开返回，调用方据此逐行解析。
+#[napi(object)]
+pub struct JsonlEvents {
+  /// 每行结束偏移（u32 小端序列）。
+  pub ends: Buffer,
+  /// 拼接后的 UTF-8 明文。
+  pub text: Buffer,
+}
+
+/// 读出一个 JSONL 会话的完整内容。
+///
+/// 末尾不完整的帧（崩溃留下的撕裂尾）会被截掉，调用方应据此重建写句柄。
+/// @param path 会话日志路径
+/// @returns 偏移表与明文
+#[napi]
+pub fn jsonl_read_full_events(path: String) -> Result<JsonlEvents> {
+  let bytes = fs::read(&path).map_err(|e| napi::Error::from_reason(format!("读文件失败: {e}")))?;
+  if bytes.is_empty() {
+    return Err(napi::Error::from_reason("会话日志为空".to_string()));
+  }
+  let (frames, _torn) = scan_frames(&bytes)?;
+  if frames.is_empty() {
+    return Err(napi::Error::from_reason("会话日志没有完整帧".to_string()));
+  }
+  // 撕裂尾不参与读取：物理上不完整，逻辑上尚未提交。
+  let plain = decode_frames_parallel(&bytes, &frames)?;
+  let ends = line_ends(&plain);
+  Ok(JsonlEvents { ends, text: Buffer::from(plain) })
+}
+/// 一个 JSONL 会话的文件信息：完整帧覆盖的字节数与行数。
+///
+/// 写路径需要知道从哪里继续追加，读路径需要知道窗口落在哪个帧里。
+#[napi(object)]
+pub struct JsonlFileInfo {
+  /// 完整帧覆盖到的字节位置（撕裂尾从这里开始）。
+  pub complete_bytes: u32,
+  /// 完整帧的帧数。
+  pub frame_count: u32,
+}
+
+/// 扫描一个 JSONL 会话的文件结构，不解压。
+/// @param path 会话日志路径
+/// @returns 完整部分的字节长度与帧数
+#[napi]
+pub fn jsonl_scan_file(path: String) -> Result<JsonlFileInfo> {
+  let bytes = fs::read(&path).map_err(|e| napi::Error::from_reason(format!("读文件失败: {e}")))?;
+  let (frames, torn) = scan_frames(&bytes)?;
+  let complete = match torn {
+    Some(start) => start,
+    None => bytes.len() as u32,
+  };
+  Ok(JsonlFileInfo { complete_bytes: complete, frame_count: frames.len() as u32 })
+}
+
+/// 追加一批事件到 JSONL 会话。
+///
+/// 一个批次写成一个独立帧：帧是 zstd 的独立解码单元，追加即新建，
+/// 不必回填最后一帧。写入前先截掉崩溃留下的撕裂尾，写完 fsync。
+/// 每行必须是完整事件 JSON，末尾有无换行都可以。
+/// @param path 会话日志路径
+/// @param lines 事件 JSON 行（以 \n 分隔）
+/// @returns 写入的事件条数
+#[napi]
+pub fn jsonl_append_events(path: String, lines: Buffer) -> Result<u32> {
+  use std::fs::OpenOptions;
+  use std::io::{Read, Seek, SeekFrom, Write};
+  // 1) 现有文件：扫帧，确定完整部分与撕裂尾。
+  let mut file = OpenOptions::new()
+    .read(true)
+    .write(true)
+    .open(&path)
+    .map_err(|e| napi::Error::from_reason(format!("打开会话日志失败: {e}")))?;
+  let mut existing = Vec::new();
+  file.read_to_end(&mut existing)
+    .map_err(|e| napi::Error::from_reason(format!("读取会话日志失败: {e}")))?;
+  let (_frames, torn) = scan_frames(&existing)?;
+  if let Some(start) = torn {
+    file.set_len(start as u64)
+      .map_err(|e| napi::Error::from_reason(format!("截断撕裂尾失败: {e}")))?;
+    file.seek(SeekFrom::Start(start as u64))
+      .map_err(|e| napi::Error::from_reason(format!("定位写入位置失败: {e}")))?;
+  } else {
+    file.seek(SeekFrom::Start(existing.len() as u64))
+      .map_err(|e| napi::Error::from_reason(format!("定位写入位置失败: {e}")))?;
+  }
+  // 2) 规整批次：去掉空行，补足换行分隔；计算条数。
+  let mut plain: Vec<u8> = Vec::with_capacity(lines.len() + 64);
+  let mut count = 0u32;
+  for line in lines.split(|b| *b == b'\n') {
+    let line = line.trim_ascii();
+    if line.is_empty() { continue; }
+    plain.extend_from_slice(line);
+    plain.push(b'\n');
+    count += 1;
+  }
+  if count == 0 { return Ok(0); }
+  // 3) 压缩成一帧并追加。level 3 与官方写入路径一致。
+  let frame = zstd::bulk::compress(&plain, 3)
+    .map_err(|e| napi::Error::from_reason(format!("压缩失败: {e}")))?;
+  file.write_all(&frame)
+    .map_err(|e| napi::Error::from_reason(format!("追加帧失败: {e}")))?;
+  // 4) 落盘。追加语义要求这批事件在返回后已经持久。
+  file.sync_all()
+    .map_err(|e| napi::Error::from_reason(format!("fsync 失败: {e}")))?;
+  Ok(count)
+}
