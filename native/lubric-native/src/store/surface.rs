@@ -1004,3 +1004,34 @@ fn assert_tool_result_rewrite(
     }
     Ok(())
 }
+/// 校验继承切点（对应 validateInheritedCut）。
+///
+/// 规则：未 seeded 时必须为 0；seeded 时必须给出且不超过日志长度；
+/// 切点处若不是末尾，则必须是 `session/end-seed { inherited: true }` 标记。
+fn validate_inherited_cut(header: &Value, inherited_count: i64, rows: &[EventRow]) -> Result<()> {
+    let seeded = header.get("isSeeded").and_then(|value| value.as_bool()) == Some(true);
+    if !seeded && inherited_count != 0 {
+        return Err(err("unseeded session inherited event count must be 0".to_string()));
+    }
+    if inherited_count < 0 || inherited_count > rows.len() as i64 {
+        return Err(err("session inherited event count exceeds its event log".to_string()));
+    }
+    if !seeded {
+        return Ok(());
+    }
+    if inherited_count == rows.len() as i64 {
+        return Ok(());
+    }
+    // 切点处必须是继承标记；否则仅在切点等于日志末尾时合法（上面已处理）。
+    let Some(row) = rows.get(inherited_count as usize) else {
+        return Err(err("session inherited event count exceeds its event log".to_string()));
+    };
+    if row.ty != "session/end-seed" {
+        return Err(err("seeded session constructor seed must equal its inherited prefix or mark its inherited cut".to_string()));
+    }
+    let data = decode_payload(row)?;
+    if data.get("inherited").and_then(|value| value.as_bool()) != Some(true) {
+        return Err(err("seeded session constructor seed must equal its inherited prefix or mark its inherited cut".to_string()));
+    }
+    Ok(())
+}
