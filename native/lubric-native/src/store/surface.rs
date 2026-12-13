@@ -264,6 +264,13 @@ pub fn validate_surface(db_path: String, session_id: String) -> Result<u32> {
             if is_surface_eligible(&row.ty) || row.ty == "request/header" || row.ty == "tool/result" {
                 let value = decode_payload(row)?;
                 validate_session_event_data(index as i64, &row.ty, &value)?;
+                // envelope 阶段还要求 LLM 形状：request/header 的 provider/model、
+                // 消息的角色/来源/内容、assistant 的结算字段。
+                if matches!(row.ty.as_str(),
+                    "request/header" | "developer/message" | "system/message" | "user/message"
+                    | "assistant/attempt" | "assistant/message" | "tool/result") {
+                    assert_current_llm_shape(&row.ty, Some(&value), index as i64)?;
+                }
             }
             Ok::<(), napi::Error>(())
         })?;
