@@ -106,3 +106,17 @@ pub fn stat_session(backend: String, target: String, id: String) -> Result<Optio
     _ => jsonl::stat_session(&target),
   }
 }
+/// 统一窗口读取入口：只读请求的那一段，不触碰窗口之外的数据。
+/// @param backend `sqlite` 或 `jsonl`
+/// @param target 数据库路径或会话日志路径
+/// @param id 会话 id（仅 SQLite 使用）
+/// @param offset 起始事件序号
+/// @param length 最多取多少条；负数表示到末尾
+/// @returns 窗口内的完整事件
+#[napi]
+pub fn read_window(backend: String, target: String, id: String, offset: i64, length: i64) -> Result<Events> {
+  match backend.as_str() {
+    "sqlite" => sqlite::read_window(&target, &id, offset, length),
+    _ => jsonl::read_window(&target, offset, length),
+  }
+}

@@ -284,17 +284,19 @@ pub fn sqlite_import_session(db_path: String, session_id: String, header_json: B
 pub fn list_sessions(db_path: &str) -> Result<Vec<u8>> {
   let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
     .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
-  let mut stmt = conn.prepare("select session_id, header from session_heads order by session_id")
+  let mut stmt = conn.prepare("select session_id, header, event_count, inherited_count from session_heads order by session_id")
     .map_err(|e| napi::Error::from_reason(format!("list stmt: {e}")))?;
   let mut out: Vec<u8> = Vec::new();
   let rows = stmt.query_map([], |row| {
     let id: String = row.get(0)?;
     let header: String = row.get(1)?;
-    Ok((id, header))
+    let count: i64 = row.get(2)?;
+    let inherited: i64 = row.get(3)?;
+    Ok((id, header, count, inherited))
   }).map_err(|e| napi::Error::from_reason(format!("list query: {e}")))?;
   for row in rows {
-    let (id, header) = row.map_err(|e| napi::Error::from_reason(format!("list read: {e}")))?;
-    let record = serde_json::json!({ "id": id, "header": header });
+    let (id, header, count, inherited) = row.map_err(|e| napi::Error::from_reason(format!("list read: {e}")))?;
+    let record = serde_json::json!({ "id": id, "header": header, "eventCount": count, "inheritedEventCount": inherited });
     out.extend_from_slice(record.to_string().as_bytes());
     out.push(b'\n');
   }
@@ -308,12 +310,18 @@ pub fn list_sessions(db_path: &str) -> Result<Vec<u8>> {
 pub fn stat_session(db_path: &str, session_id: &str) -> Result<Option<String>> {
   let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
     .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
-  let mut stmt = conn.prepare("select header from session_heads where session_id = ?1")
+  let mut stmt = conn.prepare("select header, event_count, inherited_count from session_heads where session_id = ?1")
     .map_err(|e| napi::Error::from_reason(format!("stat stmt: {e}")))?;
   let mut rows = stmt.query([session_id])
     .map_err(|e| napi::Error::from_reason(format!("stat query: {e}")))?;
   match rows.next().map_err(|e| napi::Error::from_reason(format!("stat next: {e}")))? {
-    Some(row) => Ok(Some(row.get::<_, String>(0).map_err(|e| napi::Error::from_reason(format!("stat get: {e}")))?)),
+    Some(row) => {
+      let header: String = row.get(0).map_err(|e| napi::Error::from_reason(format!("stat header: {e}")))?;
+      let count: i64 = row.get(1).map_err(|e| napi::Error::from_reason(format!("stat count: {e}")))?;
+      let inherited: i64 = row.get(2).map_err(|e| napi::Error::from_reason(format!("stat inherited: {e}")))?;
+      // 事件数与继承切点一并返回：revision 与 fork 切点都要用。
+      Ok(Some(format!("{{\"header\":{header},\"eventCount\":{count},\"inheritedEventCount\":{inherited}}}")))
+    }
     None => Ok(None),
   }
 }
@@ -348,4 +356,96 @@ pub fn sqlite_create_session(db_path: String, header_json: Buffer) -> Result<()>
     .map_err(|e| napi::Error::from_reason(format!("insert session: {e}")))?;
   tx.commit().map_err(|e| napi::Error::from_reason(format!("commit: {e}")))?;
   Ok(())
+}
+
+/// 读一个 SQLite 会话的窗口：按 seq 范围查询，不触碰窗口之外的行。
+/// @param db_path 数据库路径
+/// @param session_id 会话 id
+/// @param offset 起始事件序号
+/// @param length 最多取多少条
+/// @returns 窗口内的完整事件
+pub fn read_window(db_path: &str, session_id: &str, offset: i64, length: i64) -> Result<crate::store::Events> {
+  use rayon::prelude::*;
+  let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
+  let mut seg = conn.prepare("select s.segment_id, p.end_seq from segments s join session_segments p on p.segment_id = s.segment_id where p.session_id = ?1 order by s.base_seq")
+    .map_err(|e| napi::Error::from_reason(format!("seg stmt: {e}")))?;
+  let segments: Vec<(i64, i64)> = seg
+    .query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+    .map_err(|e| napi::Error::from_reason(format!("seg query: {e}")))?
+    .collect::<std::result::Result<Vec<_>, _>>()
+    .map_err(|e| napi::Error::from_reason(format!("seg read: {e}")))?;
+  let stop = offset + length.max(0);
+  let mut stmt = conn.prepare("select seq, type, time, codec, surface_op, source_seqs, ignorable, data from events where segment_id = ?1 and seq >= ?2 and seq < ?3 order by seq")
+    .map_err(|e| napi::Error::from_reason(format!("ev stmt: {e}")))?;
+  // 复用全量读取的拼装逻辑：先收集行，再并行解压，再拼事件。
+  struct Row { seq: i64, time: i64, kind: u8, surface: Option<String>, sources: Option<String>, ignorable: Option<i64>, ty: String, start: usize, end: usize }
+  let mut raw: Vec<u8> = Vec::new();
+  let mut rows: Vec<Row> = Vec::new();
+  for (segment_id, end_seq) in segments {
+    let mut iter = stmt.query([segment_id, offset.max(0), stop.min(end_seq)])
+      .map_err(|e| napi::Error::from_reason(format!("win query: {e}")))?;
+    while let Some(row) = iter.next().map_err(|e| napi::Error::from_reason(format!("win next: {e}")))? {
+      let seq: i64 = row.get(0).map_err(|e| napi::Error::from_reason(format!("seq: {e}")))?;
+      let ty: String = row.get(1).map_err(|e| napi::Error::from_reason(format!("type: {e}")))?;
+      let time: i64 = row.get(2).map_err(|e| napi::Error::from_reason(format!("time: {e}")))?;
+      let codec: i64 = row.get(3).map_err(|e| napi::Error::from_reason(format!("codec: {e}")))?;
+      let surface: Option<String> = row.get(4).map_err(|e| napi::Error::from_reason(format!("surface: {e}")))?;
+      let sources: Option<String> = row.get(5).map_err(|e| napi::Error::from_reason(format!("sources: {e}")))?;
+      let ignorable: Option<i64> = row.get(6).map_err(|e| napi::Error::from_reason(format!("ignorable: {e}")))?;
+      let start = raw.len();
+      match row.get_ref(7).map_err(|e| napi::Error::from_reason(format!("data: {e}")))? {
+        rusqlite::types::ValueRef::Blob(b) => raw.extend_from_slice(b),
+        rusqlite::types::ValueRef::Text(t) => raw.extend_from_slice(t),
+        other => return Err(napi::Error::from_reason(format!("unexpected data type {}", other.data_type()))),
+      }
+      rows.push(Row { seq, time, kind: if codec == 0 { 0 } else { 1 }, surface, sources, ignorable, ty, start, end: raw.len() });
+    }
+  }
+  let zranges: Vec<(usize, usize)> = rows.iter().filter(|r| r.kind == 1).map(|r| (r.start, r.end)).collect();
+  let inflated: Vec<std::result::Result<Vec<u8>, String>> = zranges
+    .par_iter()
+    .map(|(start, end)| {
+      let mut decoder = Decoder::new();
+      decoder.set_threads(1);
+      let mut out: Vec<u8> = Vec::new();
+      match decoder.decompress_into_vec(&raw[*start..*end], &mut out) {
+        Ok(_written) => Ok(out),
+        Err(e) => Err(format!("{e:?}")),
+      }
+    })
+    .collect();
+  let mut plain: Vec<u8> = Vec::new();
+  let mut ends: Vec<u32> = Vec::new();
+  let mut zi = 0usize;
+  for row in &rows {
+    plain.extend_from_slice(b"{\"seq\":");
+    plain.extend_from_slice(row.seq.to_string().as_bytes());
+    plain.extend_from_slice(b",\"type\":\"");
+    plain.extend_from_slice(row.ty.as_bytes());
+    plain.extend_from_slice(b"\",\"time\":");
+    plain.extend_from_slice(row.time.to_string().as_bytes());
+    if let Some(surface) = &row.surface {
+      plain.extend_from_slice(b",\"surfaceOp\":");
+      if surface.trim_start().starts_with('{') { plain.extend_from_slice(surface.as_bytes()); }
+      else { plain.extend_from_slice(b"\""); plain.extend_from_slice(surface.as_bytes()); plain.extend_from_slice(b"\""); }
+    }
+    if let Some(sources) = &row.sources {
+      plain.extend_from_slice(b",\"sourceEventSeqs\":");
+      plain.extend_from_slice(sources.as_bytes());
+    }
+    if row.ignorable == Some(1) { plain.extend_from_slice(b",\"ignorable\":true"); }
+    plain.extend_from_slice(b",\"data\":");
+    if row.kind == 0 { plain.extend_from_slice(&raw[row.start..row.end]); }
+    else {
+      let piece = inflated[zi].as_ref().map_err(|e| napi::Error::from_reason(format!("块 {zi}: {e}")))?;
+      plain.extend_from_slice(piece);
+      zi += 1;
+    }
+    plain.extend_from_slice(b"}");
+    ends.push(plain.len() as u32);
+  }
+  let mut ends_buf: Vec<u8> = Vec::with_capacity(ends.len() * 4);
+  for end in &ends { ends_buf.extend_from_slice(&end.to_le_bytes()); }
+  Ok(crate::store::Events { ends: Buffer::from(ends_buf), text: Buffer::from(plain) })
 }

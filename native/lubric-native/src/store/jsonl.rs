@@ -246,3 +246,36 @@ pub fn stat_session(path: &str) -> Result<Option<String>> {
     None => Ok(None),
   }
 }
+
+/// 读一个 JSONL 会话的窗口。
+///
+/// 行号必须基于整份日志：帧边界与行号无关，只解压命中帧会让行号错位。
+/// 当前实现是「并行解压全部帧后按行号切窗口」，正确性优先；
+/// 后续可以按帧索引优化成只解压命中帧。
+/// @param path 会话日志路径
+/// @param offset 起始事件序号（0 = 第一条事件，header 不算）
+/// @param length 最多取多少条；负数表示到末尾
+/// @returns 窗口内的完整事件
+pub fn read_window(path: &str, offset: i64, length: i64) -> Result<crate::store::Events> {
+  let bytes = fs::read(path).map_err(|e| napi::Error::from_reason(format!("读文件失败: {e}")))?;
+  let (frames, _torn) = scan_frames(&bytes)?;
+  if frames.is_empty() {
+    return Err(napi::Error::from_reason("会话日志没有完整帧".to_string()));
+  }
+  let plain = decode_frames_parallel(&bytes, &frames)?;
+  let all_ends = line_ends(&plain);
+  let line_count = all_ends.len() / 4;
+  // 事件 i 对应日志第 i+1 行（第 0 行是 header）。
+  let from = ((offset.max(0) as usize) + 1).min(line_count);
+  let to = if length < 0 { line_count } else { (from + length as usize).min(line_count) };
+  if from >= to {
+    return Ok(crate::store::Events { ends: Buffer::from(Vec::new()), text: Buffer::from(Vec::new()) });
+  }
+  let table = all_ends.as_ref();
+  let read_end = |i: usize| u32::from_le_bytes([table[i * 4], table[i * 4 + 1], table[i * 4 + 2], table[i * 4 + 3]]) as usize;
+  let start_byte = if from == 0 { 0 } else { read_end(from - 1) + 1 };
+  let end_byte = read_end(to - 1) + 1;
+  let window = &plain[start_byte..end_byte];
+  let ends = line_ends(window);
+  Ok(crate::store::Events { ends, text: Buffer::from(window.to_vec()) })
+}
