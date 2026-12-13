@@ -100,16 +100,22 @@ pub fn read_events(db_path: &str, session_id: &str) -> Result<crate::store::Even
     .filter(|m| m.kind == 1)
     .map(|m| (m.start, m.end))
     .collect();
+  // 每个工作线程复用一个 Decoder：Decoder 内部有工作区分配，逐帧新建会把并行收益吃掉。
+  thread_local! {
+    static TLS: std::cell::RefCell<Decoder> = std::cell::RefCell::new(Decoder::new());
+  }
   let inflated: Vec<std::result::Result<Vec<u8>, String>> = zranges
     .par_iter()
     .map(|(start, end)| {
-      let mut decoder = Decoder::new();
-      decoder.set_threads(1);
-      let mut out: Vec<u8> = Vec::new();
-      match decoder.decompress_into_vec(&raw[*start..*end], &mut out) {
-        Ok(_written) => Ok(out),
-        Err(e) => Err(format!("{e:?}")),
-      }
+      TLS.with(|cell| {
+        let mut decoder = cell.borrow_mut();
+        decoder.set_threads(1);
+        let mut out: Vec<u8> = Vec::new();
+        match decoder.decompress_into_vec(&raw[*start..*end], &mut out) {
+          Ok(_written) => Ok(out),
+          Err(e) => Err(format!("{e:?}")),
+        }
+      })
     })
     .collect();
   let mut plain: Vec<u8> = Vec::with_capacity(raw.len() * 2);
@@ -420,16 +426,21 @@ pub fn read_window(db_path: &str, session_id: &str, offset: i64, length: i64) ->
     }
   }
   let zranges: Vec<(usize, usize)> = rows.iter().filter(|r| r.kind == 1).map(|r| (r.start, r.end)).collect();
+  thread_local! {
+    static TLS: std::cell::RefCell<Decoder> = std::cell::RefCell::new(Decoder::new());
+  }
   let inflated: Vec<std::result::Result<Vec<u8>, String>> = zranges
     .par_iter()
     .map(|(start, end)| {
-      let mut decoder = Decoder::new();
-      decoder.set_threads(1);
-      let mut out: Vec<u8> = Vec::new();
-      match decoder.decompress_into_vec(&raw[*start..*end], &mut out) {
-        Ok(_written) => Ok(out),
-        Err(e) => Err(format!("{e:?}")),
-      }
+      TLS.with(|cell| {
+        let mut decoder = cell.borrow_mut();
+        decoder.set_threads(1);
+        let mut out: Vec<u8> = Vec::new();
+        match decoder.decompress_into_vec(&raw[*start..*end], &mut out) {
+          Ok(_written) => Ok(out),
+          Err(e) => Err(format!("{e:?}")),
+        }
+      })
     })
     .collect();
   let mut plain: Vec<u8> = Vec::new();
