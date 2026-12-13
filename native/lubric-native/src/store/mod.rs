@@ -5,6 +5,7 @@
 
 pub mod jsonl;
 pub mod sqlite;
+pub mod surface;
 
 use napi::bindgen_prelude::Buffer;
 use napi::Result;
