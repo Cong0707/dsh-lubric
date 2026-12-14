@@ -15,6 +15,6 @@
       config:
         mode: takeover
         root: ''
-        autoCompact: true
-        backgroundCompact: true
+        autoCompact: false
+        backgroundCompact: false
         frameEvents: 512
