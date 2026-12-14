@@ -13,6 +13,8 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use zefiro::Decoder;
 
+mod compact;
+
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 
 #[napi(object)]

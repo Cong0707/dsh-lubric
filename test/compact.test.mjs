@@ -12,18 +12,18 @@ async function withTemp(fn) {
   try { return await fn(dir); } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-test('assess 能识别碎帧会话', async () => withTemp((dir) => {
+test('assess 能识别碎帧会话', async () => withTemp(async (dir) => {
   const p = join(dir, 'session.v4.jsonl.zstd');
   writeFileSync(p, makeFragileSession({ events: 200 }));
-  const v = assess(p, { fragileEventsPerFrame: 32, minFrames: 16 });
+  const v = await assess(p, { fragileEventsPerFrame: 32, minFrames: 16 });
   assert.equal(v.worth, true);
   assert.ok(v.frames >= 200);
 }));
 
-test('assess 对已合并会话判为不值得', async () => withTemp((dir) => {
+test('assess 对已合并会话判为不值得', async () => withTemp(async (dir) => {
   const p = join(dir, 'session.v4.jsonl.zstd');
   writeFileSync(p, makeSession({ events: 200, perFrame: 100 }));
-  const v = assess(p, { fragileEventsPerFrame: 32, minFrames: 16 });
+  const v = await assess(p, { fragileEventsPerFrame: 32, minFrames: 16 });
   assert.equal(v.worth, false);
 }));
 
