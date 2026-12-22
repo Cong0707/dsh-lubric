@@ -348,10 +348,14 @@ pub fn stat_session(db_path: &str, session_id: &str) -> Result<Option<String>> {
 }
 
 /// 在 SQLite 里新建一个空会话（Segment + sessions 行）。
+///
+/// header 存的是**纯 header**（schema 是 .strict()，多一个字段官方就判损坏并 omit）；
+/// 继承前缀长度单独放 sessions.inherited_count 列，不能塞进 header JSON。
 /// @param db_path 数据库路径
 /// @param header_json 会话 header 的 JSON 文本
+/// @param inherited_count 继承前缀长度
 #[napi]
-pub fn sqlite_create_session(db_path: String, header_json: Buffer) -> Result<()> {
+pub fn sqlite_create_session(db_path: String, header_json: Buffer, inherited_count: Option<u32>) -> Result<()> {
   let conn = rusqlite::Connection::open(&db_path)
     .map_err(|e| napi::Error::from_reason(format!("open: {e}")))?;
   conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
@@ -362,7 +366,7 @@ pub fn sqlite_create_session(db_path: String, header_json: Buffer) -> Result<()>
     .map_err(|e| napi::Error::from_reason(format!("header 解析失败: {e}")))?;
   let id = header_value.get("id").and_then(|v| v.as_str())
     .ok_or_else(|| napi::Error::from_reason("header 缺少 id".to_string()))?;
-  let inherited: i64 = header_value.get("inheritedEventCount").and_then(|v| v.as_i64()).unwrap_or(0);
+  let inherited: i64 = inherited_count.map(|v| v as i64).unwrap_or(0);
   let tx = conn.unchecked_transaction()
     .map_err(|e| napi::Error::from_reason(format!("tx: {e}")))?;
   let next_segment: i64 = tx
