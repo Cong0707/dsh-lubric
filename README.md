@@ -60,12 +60,13 @@ session directory and validated against the size and modification time of the so
 A valid index allows a session to be opened without reading the log at all: frame payloads
 are fetched with seek operations when they are needed.
 
-### 4. Optional native backend
+### 4. Native backend
 
 A napi-rs module performs reading, frame scanning, decompression, line indexing and buffer
 delivery. Frames are decompressed in parallel across threads, and the index is computed
-once and cached. The module is optional: when it is absent or fails to load, a pure
-JavaScript implementation with identical semantics is used.
+once and cached. The module is required: the repository ships the prebuilt binary
+(`native/lubric-native/lubric_native.node`), and the plugin throws when it cannot be
+loaded.
 
 JSON parsing is deliberately **not** replaced. Measurements show that constructing
 hundreds of thousands of JavaScript objects from native code is roughly eight times
@@ -87,9 +88,10 @@ Installation from a local checkout is equally supported:
 dsh plugin --profile web add file:/path/to/dsh-lubric
 ```
 
-The package is a standard plugin bundle. Its `cordis.patch.yml` disables the built-in
-JSONL persistence backend and inserts this plugin in takeover mode; the DSH loader applies
-it automatically. Uninstalling with `dsh plugin remove` removes the patch as well.
+The package is a standard plugin bundle. Its `cordis.patch.yml` inserts this plugin in
+takeover mode; once the stock persistence service is registered, the plugin installs its
+own implementation on the same service instance. The DSH loader applies the patch
+automatically. Uninstalling with `dsh plugin remove` removes the patch as well.
 
 No command-line tool, profile copy or environment variable is introduced.
 
@@ -98,8 +100,9 @@ No command-line tool, profile copy or environment variable is introduced.
 1. **One representation on disk.** Sessions remain valid JSONL+zstd frame sequences.
    No sidecar files, no renamed artifacts, no additional fields.
 2. **The index is a cache.** A missing, stale or corrupted index falls back to scanning.
-3. **Failure degrades, never corrupts.** Absent or incompatible native modules fall back
-   to the JavaScript implementation; an unverifiable rewrite is discarded.
+3. **Failure degrades, never corrupts.** A missing or incompatible native module makes the
+   plugin fail at startup instead of falling back to a slower path; an unverifiable
+   rewrite is discarded.
 4. **No internal package imports.** The plugin obtains the persistence base class from the
    running instance instead of importing it, so it does not depend on the caller's
    dependency tree.
